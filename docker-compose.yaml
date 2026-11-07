@@ -1,7 +1,8 @@
 services:
   autopcr:
     image: ghcr.io/lumokato/autopcr:latest
-    pull_policy: always
+    # GitHub/GHCR 已随账号停用不可拉取；依赖本地缓存镜像，避免每次重建在 pull 阶段失败。
+    pull_policy: if_not_present
     container_name: autopcr
     restart: unless-stopped
     environment:
