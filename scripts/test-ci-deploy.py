@@ -5,63 +5,83 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / 'scripts' / 'ci-deploy.mjs'
 SOURCE = 'a' * 40
 DIGEST = 'sha256:' + 'b' * 64
 IMAGE = 'docker.at.lineskys.com:2678/multica/autopcr@' + DIGEST
+CONFIG = 'sha256:' + 'f' * 64
+OLD_CONFIG = 'sha256:' + '0' * 64
 FALLBACK = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:002ab1c19cf1dfa04457ed04541cd560f11ec346a9c3364a2ea314fca2286927'
+IMAGE_B = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:' + 'c' * 64
+IMAGE_A = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:' + 'd' * 64
 
 HARNESS = r'''
-import {release, recordManifest, setEnv, envValue, FALLBACK_IMAGE} from './scripts/ci-deploy.mjs';
+import {release} from './scripts/ci-deploy.mjs';
 const scenario = JSON.parse(process.argv[1]);
 const calls = [];
 let state = {
   composeId: 'rjd_dPj1zszfFF2ocA55v', appName: 'autopcr-uk03-go8dtu',
   sourceType: 'git', customGitBranch: 'main', composePath: './docker-compose.yaml',
   composeStatus: 'done', env: scenario.env ?? 'AUTOPCR_CRON_ENABLED=true\n', autoDeploy: true,
-  deployments: [{deploymentId: 'old', status: 'done', createdAt: '2026-11-13T09:59:38.707Z'}],
   ...scenario.compose,
 };
+let deployed = false;
+let containerId = 'oldctr';
+let deployBody = null;
 const request = async (path, body) => {
   const op = path.split('?')[0];
   calls.push({op, body});
-  if (op === 'compose.one') {
-    const drain = calls.filter(c => c.op === 'compose.one').length - 1;
-    if (drain > 0 && state.deployments.some(d => d.createdAt >= '2026-11-13T14:00:00.000Z')) {
-      const mine = state.deployments.filter(d => d.createdAt >= '2026-11-13T14:00:00.000Z').at(-1);
-      mine.status = scenario.deployStatus || 'done';
-      return {...state};
-    }
-    return {...state};
-  }
+  if (op === 'compose.one') return {...state};
   if (op === 'compose.update') {
-    const drifted = scenario.driftField;
-    state = {...state, env: body.env, ...(drifted ? {[drifted]: 'mutated'} : {})};
+    state = {...state, env: body.env, ...(scenario.driftField ? {[scenario.driftField]: 'mutated'} : {})};
     return {};
-  }
-  if (op === 'trpc/docker.getContainersByAppNameMatch') {
-    const deployed = state.deployments.some(d => d.createdAt >= '2026-11-13T14:00:00.000Z');
-    const id = deployed && !scenario.noRecreate ? 'newctr' : 'oldctr';
-    return {result: {data: {json: [{containerId: id, state: 'running', name: 'autopcr'}]}}};
   }
   if (op === 'compose.deploy') {
-    if (scenario.deployHttpError) { const e = new Error('compose.deploy HTTP 500; read state'); throw e; }
-    state.deployments = [...state.deployments, {deploymentId: 'new1', status: 'running', createdAt: '2026-11-13T14:00:00.000Z'}];
-    return {};
+    if (scenario.deployHttpError) throw new Error('compose.deploy HTTP 500; read deployment state before retrying');
+    deployed = true;
+    deployBody = body;
+    if (!scenario.noRecreate) containerId = 'newctr';
+    return scenario.deployResponse || {};
+  }
+  if (op === 'trpc/docker.getContainersByAppNameMatch') {
+    return {result: {data: {json: [{containerId, state: 'running', name: 'autopcr'}]}}};
+  }
+  if (op === 'trpc/docker.getConfig') {
+    // A recreated container can still run the old image: that must not count as success.
+    const image = scenario.runningImage ?? (deployed ? 'IMAGE_CONFIG_PLACEHOLDER' : 'OLD_CONFIG_PLACEHOLDER');
+    return {result: {data: {json: {Image: image, RestartCount: 0, State: {Running: scenario.containerStopped ? false : true}}}}};
+  }
+  if (op === 'trpc/deployment.allByCompose') {
+    if (scenario.driftField) return {result: {data: {json: []}}};
+    const started = deployed && !scenario.deploymentNeverAppears;
+    const items = [{deploymentId: 'old', status: 'done', createdAt: '2026-11-13T09:59:38.707Z', description: 'manual'}];
+    if (started) {
+      items.push({
+        deploymentId: 'new1',
+        status: scenario.deployStatus || 'done',
+        createdAt: '2026-11-13T14:00:00.000Z',
+        description: scenario.unrelatedDeployment ? 'Unrelated manual deploy' : (deployBody?.description || ''),
+      });
+    }
+    return {result: {data: {json: items}}};
   }
   throw new Error('unexpected ' + op);
 };
 let clock = Date.parse('2026-11-13T14:00:00.000Z');
 const env = {GITHUB_REF: 'refs/heads/main', SOURCE_COMMIT: scenario.envSource ?? 'SOURCE_PLACEHOLDER'};
-const receipt = {source_sha: scenario.source ?? 'SOURCE_PLACEHOLDER', image: scenario.image ?? 'IMAGE_PLACEHOLDER'};
+const receipt = {
+  source_sha: scenario.source ?? 'SOURCE_PLACEHOLDER',
+  image: scenario.image ?? 'IMAGE_PLACEHOLDER',
+  image_config: scenario.imageConfig ?? 'IMAGE_CONFIG_PLACEHOLDER',
+};
 try {
   const result = await release({env, receipt, request, rollback: scenario.rollback === true,
     now: () => clock, sleep: async () => { clock += 10000; }, timeoutMs: 30000});
-  console.log(JSON.stringify({ok: true, result, calls, env: state.env, deployments: state.deployments}));
+  console.log(JSON.stringify({ok: true, result, calls, env: state.env, containerId}));
 } catch (error) {
-  console.log(JSON.stringify({ok: false, error: error.message, calls, env: state.env}));
+  console.log(JSON.stringify({ok: false, error: error.message, calls, env: state.env, containerId}));
 }
-'''.replace('IMAGE_PLACEHOLDER', IMAGE).replace('SOURCE_PLACEHOLDER', SOURCE)
+'''.replace('IMAGE_CONFIG_PLACEHOLDER', CONFIG).replace('OLD_CONFIG_PLACEHOLDER', OLD_CONFIG) \
+   .replace('IMAGE_PLACEHOLDER', IMAGE).replace('SOURCE_PLACEHOLDER', SOURCE)
 
 
 class ReleaseGate(unittest.TestCase):
@@ -74,18 +94,22 @@ class ReleaseGate(unittest.TestCase):
     def ops(self, outcome):
         return [c['op'] for c in outcome['calls']]
 
-    def test_main_deploys_verified_digest_and_waits_for_completion(self):
+    def env_lines(self, outcome):
+        return outcome['env'] + '\n'
+
+    def test_main_deploys_verified_digest_after_binding_deployment(self):
         outcome = self.run_scenario()
         self.assertTrue(outcome['ok'], outcome.get('error'))
         self.assertEqual(outcome['result']['image'], IMAGE)
-        self.assertEqual(outcome['result']['previous_image'], FALLBACK)
         self.assertEqual(outcome['result']['deployment_id'], 'new1')
-        self.assertEqual(self.ops(outcome), ['compose.one', 'compose.update', 'compose.one',
-                                             'trpc/docker.getContainersByAppNameMatch', 'compose.deploy',
-                                             'compose.one', 'trpc/docker.getContainersByAppNameMatch'])
-        self.assertIn('AUTOPCR_IMAGE=' + IMAGE, outcome['env'] + '\n')
-        self.assertIn('AUTOPCR_CRON_ENABLED=true', outcome['env'] + '\n')
-        self.assertEqual(outcome['result']['container_id'], 'newctr')
+        self.assertEqual(outcome['result']['container_image'], CONFIG)
+        self.assertEqual(outcome['result']['previous_image'], FALLBACK)
+        self.assertEqual(outcome['result']['confirmed_image'], IMAGE)
+        self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_PREVIOUS_IMAGE=' + FALLBACK, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_CRON_ENABLED=true', self.env_lines(outcome))
+        # Never claim success before the container inspect matches the receipt.
+        self.assertLess(self.ops(outcome).index('compose.deploy'), self.ops(outcome).index('trpc/docker.getConfig'))
 
     def test_feature_branch_writes_nothing(self):
         program = HARNESS.replace("GITHUB_REF: 'refs/heads/main'", "GITHUB_REF: 'refs/heads/feature'")
@@ -93,9 +117,30 @@ class ReleaseGate(unittest.TestCase):
                                 text=True, capture_output=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         outcome = json.loads(result.stdout)
-        self.assertTrue(outcome['ok'], outcome.get('error'))
         self.assertEqual(outcome['result'], {'skipped': 'non-main ref'})
         self.assertEqual(outcome['calls'], [])
+
+    def test_recreated_container_running_old_image_fails(self):
+        outcome = self.run_scenario(runningImage=OLD_CONFIG)
+        self.assertFalse(outcome['ok'])
+        self.assertIn('is not the verified image', outcome['error'])
+        # The recovery point must not have been promoted by this failed attempt.
+        self.assertNotIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE, self.env_lines(outcome))
+
+    def test_deployment_not_bound_to_this_run_fails(self):
+        outcome = self.run_scenario(unrelatedDeployment=True)
+        self.assertFalse(outcome['ok'])
+        self.assertIn('did not finish', outcome['error'])
+
+    def test_missing_deployment_record_fails(self):
+        outcome = self.run_scenario(deploymentNeverAppears=True)
+        self.assertFalse(outcome['ok'])
+        self.assertIn('did not finish', outcome['error'])
+
+    def test_stopped_container_fails(self):
+        outcome = self.run_scenario(containerStopped=True)
+        self.assertFalse(outcome['ok'])
+        self.assertIn('not running', outcome['error'])
 
     def test_receipt_from_another_commit_is_refused(self):
         outcome = self.run_scenario(source='c' * 40, envSource=SOURCE)
@@ -109,15 +154,11 @@ class ReleaseGate(unittest.TestCase):
         self.assertIn('immutable', outcome['error'])
         self.assertNotIn('compose.deploy', self.ops(outcome))
 
-    def test_unchanged_container_is_treated_as_failed_deploy(self):
-        outcome = self.run_scenario(noRecreate=True)
+    def test_receipt_without_image_config_is_refused(self):
+        outcome = self.run_scenario(imageConfig='latest')
         self.assertFalse(outcome['ok'])
-        self.assertIn('not recreated', outcome['error'])
-
-    def test_failed_deployment_is_reported(self):
-        outcome = self.run_scenario(deployStatus='error')
-        self.assertFalse(outcome['ok'])
-        self.assertIn('deployment failed', outcome['error'])
+        self.assertIn('image config digest', outcome['error'])
+        self.assertNotIn('compose.deploy', self.ops(outcome))
 
     def test_unrelated_field_drift_blocks_deploy(self):
         outcome = self.run_scenario(driftField='composeFile')
@@ -125,11 +166,35 @@ class ReleaseGate(unittest.TestCase):
         self.assertIn('unrelated fields', outcome['error'])
         self.assertNotIn('compose.deploy', self.ops(outcome))
 
-    def test_rollback_uses_recorded_previous_image(self):
-        outcome = self.run_scenario(rollback=True, env='AUTOPCR_IMAGE=' + IMAGE + '\nAUTOPCR_PREVIOUS_IMAGE=' + FALLBACK + '\n')
+    def test_failed_deployment_keeps_recovery_point(self):
+        start = 'AUTOPCR_IMAGE=' + IMAGE_B + '\nAUTOPCR_CONFIRMED_IMAGE=' + IMAGE_A + '\nAUTOPCR_PREVIOUS_IMAGE=' + FALLBACK + '\n'
+        outcome = self.run_scenario(deployStatus='error', env=start)
+        self.assertFalse(outcome['ok'])
+        self.assertIn('deployment failed', outcome['error'])
+        self.assertIn('AUTOPCR_PREVIOUS_IMAGE=' + FALLBACK, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE_A, self.env_lines(outcome))
+
+    def test_repeat_of_confirmed_candidate_keeps_older_recovery_point(self):
+        start = 'AUTOPCR_IMAGE=' + IMAGE + '\nAUTOPCR_CONFIRMED_IMAGE=' + IMAGE + '\nAUTOPCR_PREVIOUS_IMAGE=' + IMAGE_A + '\n'
+        outcome = self.run_scenario(env=start)
+        self.assertTrue(outcome['ok'], outcome.get('error'))
+        self.assertIn('AUTOPCR_PREVIOUS_IMAGE=' + IMAGE_A, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE, self.env_lines(outcome))
+
+    def test_rollback_returns_to_recorded_recovery_point(self):
+        start = 'AUTOPCR_IMAGE=' + IMAGE + '\nAUTOPCR_CONFIRMED_IMAGE=' + IMAGE + '\nAUTOPCR_PREVIOUS_IMAGE=' + FALLBACK + '\n'
+        outcome = self.run_scenario(rollback=True, env=start)
         self.assertTrue(outcome['ok'], outcome.get('error'))
         self.assertEqual(outcome['result']['image'], FALLBACK)
-        self.assertIn('AUTOPCR_IMAGE=' + FALLBACK, outcome['env'] + '\n')
+        self.assertIn('AUTOPCR_IMAGE=' + FALLBACK, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + FALLBACK, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_PREVIOUS_IMAGE=' + IMAGE, self.env_lines(outcome))
+
+    def test_rollback_without_recovery_point_refuses(self):
+        outcome = self.run_scenario(rollback=True, env='AUTOPCR_IMAGE=' + IMAGE + '\n')
+        self.assertFalse(outcome['ok'])
+        self.assertIn('No recovery point', outcome['error'])
+        self.assertNotIn('compose.deploy', self.ops(outcome))
 
 
 class ManifestReceipt(unittest.TestCase):

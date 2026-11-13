@@ -6,7 +6,8 @@ import { pathToFileURL } from 'node:url';
 
 export const COMPOSE_ID = 'rjd_dPj1zszfFF2ocA55v';
 export const APP_NAME = 'autopcr-uk03-go8dtu';
-// Image verified and deployed before this pipeline existed; also the rollback floor.
+export const SERVICE = 'autopcr';
+// Registry digest verified and running before this pipeline existed; also the recovery floor.
 export const FALLBACK_IMAGE = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:002ab1c19cf1dfa04457ed04541cd560f11ec346a9c3364a2ea314fca2286927';
 const REGISTRY = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:';
 // Dokploy replaces every field it receives, so unrelated fields are echoed back unchanged.
@@ -37,70 +38,131 @@ export function envValue(text, key) {
 }
 
 export function setEnv(text, values) {
-  const keys = Object.keys(values);
+  const keys = Object.keys(values).filter(key => values[key] !== undefined);
   const rest = (text || '').split(/\r?\n/).filter(line => !keys.some(key => new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=`).test(line)));
   while (rest.length && rest.at(-1) === '') rest.pop();
-  return [...rest, ...Object.entries(values).map(([key, value]) => `${key}=${value}`), ''].join('\n');
+  return [...rest, ...keys.map(key => `${key}=${values[key]}`), ''].join('\n');
 }
 
-// Refuses to write unless this is a main-ref run of the verified compose, then
-// deploys by immutable digest and waits for Dokploy to report the new deployment.
+// Writes env and rereads it; an unverified write never counts as done.
+async function persistEnv({ request, before, env }) {
+  const body = { composeId: COMPOSE_ID };
+  for (const field of PRESERVED_FIELDS) if (before[field] !== undefined && before[field] !== null) body[field] = before[field];
+  body.env = env;
+  await request('compose.update', body);
+  const saved = await request('compose.one?composeId=' + COMPOSE_ID);
+  requireThat(saved.env === env, 'Environment did not persist');
+  const drifted = PRESERVED_FIELDS.filter(field => digestOf(before[field]) !== digestOf(saved[field]));
+  requireThat(!drifted.length, 'Dokploy update changed unrelated fields: ' + drifted.join(','));
+  return saved;
+}
+
+// Success is only claimed for a container that actually runs the verified image config.
+async function verifyContainer({ trpc, expectedConfig, previousContainer, service }) {
+  const containers = await trpc('docker.getContainersByAppNameMatch', { appName: APP_NAME, appType: 'docker-compose' });
+  const running = (containers || []).find(c => c.name === service && c.state === 'running');
+  requireThat(running, 'No running ' + service + ' container after deployment');
+  requireThat(running.containerId !== previousContainer, 'Container was not recreated; the new image reference did not reach compose');
+  const inspect = await trpc('docker.getConfig', { containerId: running.containerId });
+  requireThat(inspect && typeof inspect === 'object', 'Container inspect unavailable');
+  requireThat(inspect.State?.Running === true, 'Container is not running');
+  requireThat(typeof inspect.Image === 'string' && inspect.Image.startsWith('sha256:'), 'Container image identity unavailable');
+  if (expectedConfig) {
+    requireThat(inspect.Image === expectedConfig, 'Running container image ' + inspect.Image + ' is not the verified image ' + expectedConfig);
+  }
+  return { containerId: running.containerId, image: inspect.Image, restartCount: inspect.RestartCount };
+}
+
 export async function release({ env, receipt, request, rollback = false, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)), timeoutMs = 420000 }) {
   if (env.GITHUB_REF !== 'refs/heads/main') return { skipped: 'non-main ref' };
   if (!rollback) {
     requireThat(/^[0-9a-f]{40}$/.test(env.SOURCE_COMMIT || ''), 'Missing pushed SHA');
     requireThat(receipt?.source_sha === env.SOURCE_COMMIT, 'Receipt source differs from the pushed SHA');
     requireThat(isImmutableImage(receipt.image), 'Receipt must carry an immutable AutoPCR image');
+    requireThat(/^sha256:[0-9a-f]{64}$/.test(receipt.image_config || ''), 'Receipt must carry the image config digest');
   }
-  // Dokploy's read procedures are tRPC GETs; writes below stay on the REST surface.
+  // Dokploy reads are tRPC GETs; the compose writes below stay on the REST surface.
   const trpc = async (name, payload) => {
     const response = await request(`trpc/${name}?input=${encodeURIComponent(JSON.stringify({ json: payload }))}`);
     return response?.result?.data?.json;
   };
+
   const before = await request('compose.one?composeId=' + COMPOSE_ID);
   requireThat(before.composeId === COMPOSE_ID && before.appName === APP_NAME, 'Unexpected Dokploy compose');
   requireThat(before.sourceType === 'git' && before.customGitBranch === 'main' && before.composePath === './docker-compose.yaml', 'Dokploy git source changed');
   requireThat(before.composeStatus !== 'running', 'Another Dokploy deployment is running');
-  const previous = envValue(before.env, 'AUTOPCR_IMAGE') || FALLBACK_IMAGE;
-  const target = rollback ? envValue(before.env, 'AUTOPCR_PREVIOUS_IMAGE') : receipt.image;
-  requireThat(isImmutableImage(previous), 'Current deployment image is not an immutable reference');
-  requireThat(isImmutableImage(target), rollback ? 'No previous image recorded for rollback' : 'Target image is not immutable');
 
-  const updated = setEnv(before.env, { AUTOPCR_IMAGE: target, AUTOPCR_PREVIOUS_IMAGE: previous });
-  const body = { composeId: COMPOSE_ID };
-  for (const field of PRESERVED_FIELDS) if (before[field] !== undefined && before[field] !== null) body[field] = before[field];
-  body.env = updated;
-  await request('compose.update', body);
-  const saved = await request('compose.one?composeId=' + COMPOSE_ID);
-  requireThat(saved.env === updated, 'Environment did not persist; deployment not requested');
-  const drifted = PRESERVED_FIELDS.filter(field => digestOf(before[field]) !== digestOf(saved[field]));
-  requireThat(!drifted.length, 'Dokploy update changed unrelated fields: ' + drifted.join(','));
+  // AUTOPCR_CONFIRMED_IMAGE is the last image proven to run; AUTOPCR_PREVIOUS_IMAGE is what
+  // rollback returns to. Neither moves until a deployment is verified, so a failed or
+  // repeated attempt cannot consume the recovery point.
+  const confirmed = envValue(before.env, 'AUTOPCR_CONFIRMED_IMAGE') || FALLBACK_IMAGE;
+  const rollbackPoint = envValue(before.env, 'AUTOPCR_PREVIOUS_IMAGE');
+  const declared = envValue(before.env, 'AUTOPCR_IMAGE') || FALLBACK_IMAGE;
+  requireThat(isImmutableImage(confirmed), 'Confirmed image is not an immutable reference');
+  requireThat(isImmutableImage(declared), 'Declared image is not an immutable reference');
+  const target = rollback ? rollbackPoint : receipt.image;
+  requireThat(isImmutableImage(target), rollback ? 'No recovery point recorded; refusing to guess' : 'Target image is not immutable');
 
   const containersBefore = await trpc('docker.getContainersByAppNameMatch', { appName: APP_NAME, appType: 'docker-compose' });
-  const previousContainer = (containersBefore || []).find(c => c.state === 'running')?.containerId;
+  const previousContainer = (containersBefore || []).find(c => c.name === SERVICE && c.state === 'running')?.containerId;
+
+  // Step 1: point compose at the target only. The recovery point stays where it was.
+  let state = await persistEnv({ request, before, env: setEnv(before.env, { AUTOPCR_IMAGE: target }) });
+
+  // The deployment is bound by a marker this run writes, never by timestamp order.
+  const marker = 'autopcr-ci ' + String(env.SOURCE_COMMIT || 'rollback').slice(0, 12) + ' ' + now();
   const startedAt = now();
-  await request('compose.deploy', {
+  const accepted = await request('compose.deploy', {
     composeId: COMPOSE_ID,
-    title: rollback ? 'AutoPCR rollback to ' + target.slice(-12) : 'AutoPCR deploy ' + receipt.source_sha,
-    description: 'image=' + target,
+    title: rollback ? 'AutoPCR rollback to ' + target.slice(-12) : 'AutoPCR deploy ' + String(receipt.source_sha || '').slice(0, 12),
+    description: marker + ' image=' + target,
   });
+  const knownId = accepted?.deploymentId || accepted?.id;
+
   const deadline = startedAt + timeoutMs;
+  let deployment;
   while (now() < deadline) {
     await sleep(10000);
-    const state = await request('compose.one?composeId=' + COMPOSE_ID);
-    const mine = (state.deployments || []).find(d => Date.parse(d.createdAt) >= startedAt);
-    if (mine?.status === 'error') throw new Error('Dokploy deployment failed: ' + mine.deploymentId);
-    if (mine?.status === 'done') {
-      const containers = await trpc('docker.getContainersByAppNameMatch', { appName: APP_NAME, appType: 'docker-compose' });
-      const running = (containers || []).find(c => c.state === 'running');
-      requireThat(running, 'No running container after deployment');
-      // A recreate is the observable proof that the new image reference reached compose:
-      // an unchanged image would leave the container untouched.
-      requireThat(running.containerId !== previousContainer, 'Container was not recreated; the new image reference did not reach compose');
-      return { compose_id: COMPOSE_ID, image: target, previous_image: previous, deployment_id: mine.deploymentId, deployment_status: mine.status, container_id: running.containerId, source_sha: rollback ? null : receipt.source_sha };
-    }
+    const items = await trpc('deployment.allByCompose', { composeId: COMPOSE_ID });
+    requireThat(Array.isArray(items), 'Deployment query unavailable');
+    deployment = items.find(d => knownId ? d.deploymentId === knownId : String(d.description || '').includes(marker));
+    if (deployment?.status === 'error') throw new Error('Dokploy deployment failed: ' + deployment.deploymentId);
+    if (deployment?.status === 'done') break;
   }
-  throw new Error('Dokploy deployment not confirmed within ' + timeoutMs + 'ms; inspect deployment state before retrying');
+  requireThat(deployment?.status === 'done', 'Deployment bound to this run did not finish within ' + timeoutMs + 'ms');
+
+  // Step 2: only a container running the verified image config counts as success.
+  const container = await verifyContainer({
+    trpc,
+    expectedConfig: rollback ? null : receipt.image_config,
+    previousContainer,
+    service: SERVICE,
+  });
+  if (rollback) {
+    requireThat(container.image !== confirmed, 'Rollback did not change the running image; check the recovery point');
+  }
+
+  // Step 3: promote the verified image and move the recovery point in one verified write.
+  const nextPrevious = rollback ? declared : (target === confirmed ? rollbackPoint : confirmed);
+  state = await persistEnv({
+    request,
+    before: state,
+    env: setEnv(state.env, { AUTOPCR_IMAGE: target, AUTOPCR_CONFIRMED_IMAGE: target, AUTOPCR_PREVIOUS_IMAGE: nextPrevious }),
+  });
+
+  return {
+    compose_id: COMPOSE_ID,
+    image: target,
+    previous_image: nextPrevious || null,
+    confirmed_image: target,
+    image_config: rollback ? null : receipt.image_config,
+    source_sha: rollback ? null : receipt.source_sha,
+    deployment_id: deployment.deploymentId,
+    deployment_status: deployment.status,
+    container_id: container.containerId,
+    container_image: container.image,
+    restart_count: container.restartCount,
+  };
 }
 
 async function main() {
@@ -139,11 +201,17 @@ async function main() {
     requireThat(state.composeId === COMPOSE_ID && state.appName === APP_NAME && state.sourceType === 'git' && state.composePath === './docker-compose.yaml', 'Unexpected Dokploy compose');
     const containers = await request(`trpc/docker.getContainersByAppNameMatch?input=${encodeURIComponent(JSON.stringify({ json: { appName: APP_NAME, appType: 'docker-compose' } }))}`);
     requireThat(containers?.result?.data?.json, 'Container query returned no data');
+    const running = containers.result.data.json.filter(c => c.state === 'running');
+    const inspect = running.length
+      ? await request(`trpc/docker.getConfig?input=${encodeURIComponent(JSON.stringify({ json: { containerId: running[0].containerId } }))}`)
+      : null;
     console.log(JSON.stringify({
       compose_id: COMPOSE_ID, status: state.composeStatus,
-      current_image: envValue(state.env, 'AUTOPCR_IMAGE') || null,
+      image: envValue(state.env, 'AUTOPCR_IMAGE') || null,
+      confirmed_image: envValue(state.env, 'AUTOPCR_CONFIRMED_IMAGE') || null,
       previous_image: envValue(state.env, 'AUTOPCR_PREVIOUS_IMAGE') || null,
-      containers: containers.result.data.json.map(c => ({ containerId: c.containerId, state: c.state, status: c.status })),
+      containers: running.map(c => ({ containerId: c.containerId, state: c.state, status: c.status })),
+      running_image: inspect?.result?.data?.json?.Image || null,
     }));
     return;
   }
