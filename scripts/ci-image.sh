@@ -5,7 +5,8 @@ set -euo pipefail
 : "${HARBOR_PASSWORD:?}"
 [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
 test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
-IMAGE=docker.at.lineskys.com:2678/multica/autopcr
+REGISTRY=${HARBOR_REGISTRY:-172.16.4.1:8082}
+IMAGE=$REGISTRY/multica/autopcr
 TAG=${SOURCE_COMMIT:0:12}
 BUILDER=autopcr-ci
 check_window() {
@@ -36,6 +37,7 @@ trap cleanup EXIT
 # One AutoPCR build at a time; max-parallelism also serializes build stages.
 if ! docker buildx inspect "$BUILDER" >/dev/null 2>&1; then
   docker buildx create --name "$BUILDER" --driver docker-container \
+    --driver-opt image=mirror.gcr.io/moby/buildkit:buildx-stable-1 \
     --driver-opt memory=6g,cpu-period=100000,cpu-quota=400000,network=host \
     --buildkitd-config .forgejo/buildkitd.toml >/dev/null
 fi
@@ -45,7 +47,7 @@ check_disk() {
   [[ "$available" -ge 41943040 ]]
 }
 check_disk
-printf '%s' "$HARBOR_PASSWORD" | docker login docker.at.lineskys.com:2678 \
+printf '%s' "$HARBOR_PASSWORD" | docker login "$REGISTRY" \
   --username "$HARBOR_USERNAME" --password-stdin
 unset HARBOR_PASSWORD
 # Load to the local daemon for filesystem inspection; do not run target code.
