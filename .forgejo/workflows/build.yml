@@ -1,0 +1,28 @@
+name: Build AutoPCR
+on:
+  push:
+    branches: ['**']
+concurrency:
+  group: autopcr-image
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout pushed commit
+        env:
+          JOB_TOKEN: ${{ forgejo.token }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin "https://git.at.lineskys.com:2678/${GITHUB_REPOSITORY}.git"
+          git -c credential.helper= -c "http.extraheader=Authorization: token ${JOB_TOKEN}" fetch --no-tags origin "$SOURCE_COMMIT"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+      - name: Build and verify arm64, publish to Harbor
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: bash scripts/ci-image.sh
