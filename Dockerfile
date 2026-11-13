@@ -14,10 +14,14 @@ FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/python:3.10-slim-bookworm@s
 ARG TARGETARCH
 RUN test "$TARGETARCH" = arm64
 COPY requirements.txt /requirements.txt
-# pip selects aarch64 binary wheels; never copy native amd64 site-packages.
+# Bookworm has glibc 2.36. Explicit --platform does not expand older glibc tags,
+# so include the compatible range (UnityPy publishes a 2_17-only wheel).
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir --no-compile --only-binary=:all: \
-      --platform manylinux2014_aarch64 --platform manylinux_2_28_aarch64 \
+    set -- --platform manylinux2014_aarch64 && \
+    for minor in $(seq 17 36); do \
+      set -- "$@" --platform "manylinux_2_${minor}_aarch64"; \
+    done && \
+    pip install --no-cache-dir --no-compile --only-binary=:all: "$@" \
       --implementation cp --python-version 310 --abi cp310 \
       --target /deps -r /requirements.txt
 RUN test -f /usr/share/zoneinfo/Asia/Shanghai
