@@ -72,7 +72,7 @@ clean_build_cache
 check_disk
 check_window
 docker push "$IMAGE:$TAG"
-docker buildx imagetools inspect "$IMAGE:$TAG"
+docker manifest inspect --insecure --verbose "$IMAGE:$TAG"
 # Feature branches produce immutable candidates; only main advances latest.
 if [[ "${GITHUB_REF:-}" = refs/heads/main ]]; then
   docker tag "$IMAGE:$TAG" "$IMAGE:latest"
