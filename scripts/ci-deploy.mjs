@@ -47,6 +47,49 @@ export function setEnv(text, values) {
   return [...rest, ...keys.map(key => `${key}=${values[key]}`), ''].join('\n');
 }
 
+// Deployment output is free text and may echo a clone URL or an auth header, so every
+// failure path goes through the same redaction before anything reaches CI output.
+export function redact(text) {
+  return String(text || '')
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1***@')
+    .replace(/([?&](?:token|access_token|api_key|apikey|auth|password|passwd|secret|key)=)[^&\s]+/gi, '$1***')
+    .replace(/(\b(?:authorization|x-api-key|proxy-authorization)\s*[:=]\s*)(?:(?:basic|bearer)\s+)?\S+/gi, '$1***')
+    .replace(/(\bbearer\s+)[A-Za-z0-9._~+/=-]+/gi, '$1***')
+    .replace(/(\bbasic\s+)[A-Za-z0-9+/=]{8,}/gi, '$1***');
+}
+
+// Fixed categories only; no free text is emitted for the category itself.
+export function failureCategories(text) {
+  const value = String(text || '');
+  const labels = [];
+  if (/unauthori[sz]ed|action:\s*pull|no basic auth credentials/i.test(value)) labels.push('unauthorized');
+  if (/denied|forbidden|permission/i.test(value)) labels.push('denied');
+  if (/error|failed|no such image|manifest unknown/i.test(value)) labels.push('failed');
+  if (/not found/i.test(value)) labels.push('not found');
+  return [...new Set(labels)];
+}
+
+async function failureDetail(trpc, deployment) {
+  const stored = String(deployment.errorMessage || '').trim();
+  let detail = stored;
+  if (!detail) {
+    try {
+      const log = await trpc('deployment.readLogs', { deploymentId: deployment.deploymentId });
+      detail = String(log || '').split(/\r?\n/)
+        .filter(line => /error|unauthorized|denied|failed|no such/i.test(line))
+        .map(line => line.trim()).filter(Boolean).slice(-2).join(' | ');
+    } catch {
+      detail = '';
+    }
+  }
+  const labels = failureCategories(detail + ' ' + stored);
+  const safe = redact(detail).slice(0, 300);
+  const parts = [];
+  if (labels.length) parts.push('category: ' + labels.join(','));
+  if (safe) parts.push('detail: ' + safe);
+  return parts.length ? ' — ' + parts.join('; ') : ' — no diagnostic detail';
+}
+
 // Writes env and rereads it; an unverified write never counts as done.
 async function persistEnv({ request, before, env }) {
   const body = { composeId: COMPOSE_ID };
@@ -123,15 +166,17 @@ export async function release({ env, receipt, request, rollback = false, now = D
   // Step 1: point compose at the target only. The recovery point stays where it was.
   let state = await persistEnv({ request, before, env: setEnv(before.env, { AUTOPCR_IMAGE: target }) });
 
-  // The deployment is bound by a marker this run writes, never by timestamp order.
-  const marker = 'autopcr-ci ' + String(env.SOURCE_COMMIT || 'rollback').slice(0, 12) + ' ' + now();
+  // Dokploy overwrites title and description from git state, so the only identifier this run
+  // can claim is the deployment record that did not exist before the request. Exactly one may
+  // appear; two means another writer queued work and this run must not guess.
+  const knownIds = new Set(((await trpc('deployment.allByCompose', { composeId: COMPOSE_ID })) || []).map(d => d.deploymentId));
   const startedAt = now();
   const accepted = await request('compose.deploy', {
     composeId: COMPOSE_ID,
     title: rollback ? 'AutoPCR rollback to ' + target.slice(-12) : 'AutoPCR deploy ' + String(receipt.source_sha || '').slice(0, 12),
-    description: marker + ' image=' + target,
+    description: 'image=' + target,
   });
-  const knownId = accepted?.deploymentId || accepted?.id;
+  const acceptedId = accepted?.deploymentId || accepted?.id;
 
   const deadline = startedAt + timeoutMs;
   let deployment;
@@ -139,11 +184,26 @@ export async function release({ env, receipt, request, rollback = false, now = D
     await sleep(10000);
     const items = await trpc('deployment.allByCompose', { composeId: COMPOSE_ID });
     requireThat(Array.isArray(items), 'Deployment query unavailable');
-    deployment = items.find(d => knownId ? d.deploymentId === knownId : String(d.description || '').includes(marker));
-    if (deployment?.status === 'error') throw new Error('Dokploy deployment failed: ' + deployment.deploymentId);
+    if (acceptedId) {
+      // When Dokploy hands back an id, that record is the only acceptable outcome; another
+      // new record must never be substituted for it.
+      deployment = items.find(d => d.deploymentId === acceptedId);
+    } else {
+      const fresh = items.filter(d => !knownIds.has(d.deploymentId));
+      requireThat(fresh.length <= 1, 'More than one deployment started during this run; refusing to guess which one is ours');
+      deployment = fresh[0];
+    }
+    if (deployment?.status === 'error') {
+      throw new Error('Dokploy deployment failed: ' + deployment.deploymentId + (await failureDetail(trpc, deployment)));
+    }
     if (deployment?.status === 'done') break;
   }
-  requireThat(deployment?.status === 'done', 'Deployment bound to this run did not finish within ' + timeoutMs + 'ms');
+  if (!deployment) {
+    throw new Error(acceptedId
+      ? 'Deployment ' + acceptedId + ' never appeared; refusing to accept another record'
+      : 'No deployment from this run was created within ' + timeoutMs + 'ms');
+  }
+  requireThat(deployment.status === 'done', 'Deployment ' + deployment.deploymentId + ' did not finish within ' + timeoutMs + 'ms');
 
   // Step 2: only a container running the verified image config counts as success. This holds
   // for rollback too: "different from before" would accept a container that failed to move.
