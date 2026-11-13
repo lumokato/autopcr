@@ -8,6 +8,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout pushed commit
         env:
@@ -20,9 +21,13 @@ jobs:
           git -c credential.helper= -c "http.extraheader=Authorization: token ${JOB_TOKEN}" fetch --no-tags origin "$SOURCE_COMMIT"
           git checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
-      - name: Build and verify arm64, publish to Harbor
+      - name: Build and verify arm64, publish to Harbor, deploy main
         env:
           SOURCE_COMMIT: ${{ github.sha }}
+          GITHUB_REF: ${{ github.ref }}
           HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
           HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+          DOKPLOY_API_URL: ${{ secrets.DOKPLOY_API_URL }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          CI_IMAGE_RECEIPT: ci-image-receipt.json
         run: bash scripts/ci-image.sh
