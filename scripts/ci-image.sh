@@ -8,6 +8,8 @@ test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
 REGISTRY=${HARBOR_REGISTRY:-172.16.4.1:8082}
 IMAGE=$REGISTRY/multica/autopcr
 TAG=${SOURCE_COMMIT:0:12}
+# Digest receipt shared by the verification and deployment steps.
+CI_IMAGE_RECEIPT=${CI_IMAGE_RECEIPT:-ci-image-receipt.json}
 BUILDER=autopcr-ci
 check_window() {
   if [[ "$(TZ=Asia/Shanghai date +%H)" = 07 ]]; then
@@ -72,9 +74,19 @@ clean_build_cache
 check_disk
 check_window
 docker push "$IMAGE:$TAG"
-docker manifest inspect --insecure --verbose "$IMAGE:$TAG"
+MANIFEST=$(mktemp)
+docker manifest inspect --insecure --verbose "$IMAGE:$TAG" > "$MANIFEST"
+# The published reference is derived from the verified digest, never from a tag.
+cat "$MANIFEST"
+node scripts/ci-deploy.mjs record "$MANIFEST" "$CI_IMAGE_RECEIPT" \
+  "$SOURCE_COMMIT" \
+  "$(docker image inspect --format '{{.Id}}' "$IMAGE:$TAG")" \
+  "$ACTUAL"
+rm -f "$MANIFEST"
+cat "$CI_IMAGE_RECEIPT"
 # Feature branches produce immutable candidates; only main advances latest.
 if [[ "${GITHUB_REF:-}" = refs/heads/main ]]; then
   docker tag "$IMAGE:$TAG" "$IMAGE:latest"
   docker push "$IMAGE:latest"
+  node scripts/ci-deploy.mjs deploy
 fi

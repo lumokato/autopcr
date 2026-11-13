@@ -26,12 +26,21 @@ df() {
   printf 'testfs 104857600 100 %s 50%% /\n' "$available"
 }
 sha256sum() { shasum -a 256 "$@"; }
+node() {
+  printf 'node %s\n' "$*" >> "$PROBE_DIR/trace"
+  case "$2" in
+    record) printf '%s\n' '{"source_sha":"'"$SOURCE_COMMIT"'","image":"docker.at.lineskys.com:2678/multica/autopcr@sha256:'"$(printf 'b%.0s' {1..64})"'"}' | tee "$4" ;;
+  esac
+  return 0
+}
 docker() {
   printf 'docker %s\n' "$*" >> "$PROBE_DIR/trace"
   case "$1 $2" in
     'image inspect')
       if [[ "$*" = *Architecture* ]]; then printf 'arm64\n';
+      elif [[ "$*" = *'.Id'* ]]; then printf 'sha256:%s\n' "$(printf 'f%.0s' {1..64})";
       else printf '%s\n' "$SOURCE_COMMIT"; fi ;;
+    'manifest inspect') printf '%s\n' '{"Descriptor":{"digest":"sha256:'"$(printf 'b%.0s' {1..64})"'","platform":{"architecture":"arm64","os":"linux"}},"SchemaV2Manifest":{"config":{"digest":"sha256:'"$(printf 'f%.0s' {1..64})"'"}}}' ;;
     'create '*) printf 'probe-container\n' ;;
     'cp '*)
       if [[ "$2" = *assetmgr.py ]]; then cp autopcr/db/assetmgr.py "$3";
@@ -40,7 +49,7 @@ docker() {
     'login '*) while read -r _; do :; done; return 0 ;;
   esac
 }
-export -f git date df sha256sum docker
+export -f git date df sha256sum docker node
 bash scripts/ci-image.sh
 '''
 
@@ -56,6 +65,7 @@ class PublicationGates(unittest.TestCase):
             env = dict(os.environ, PROBE_DIR=folder, AFTER_DISK=str(disk),
                        FIRST_HOUR=first, LATER_HOUR=later, PRUNE_STATUS=str(prune),
                        SOURCE_COMMIT='a' * 40, HARBOR_USERNAME='probe',
+                       CI_IMAGE_RECEIPT=str(path / 'receipt.json'),
                        HARBOR_PASSWORD='probe', GITHUB_REF=ref)
             result = subprocess.run(['bash', '-c', WRAPPER], cwd=ROOT, env=env,
                                     text=True, capture_output=True)
@@ -100,6 +110,30 @@ class PublicationGates(unittest.TestCase):
         self.assertLess(trace.rindex('df 52428800'), trace.index('docker push'))
         self.assertEqual(trace.count('docker push'), 2)
         self.assertIn(':latest', trace)
+
+    def test_deployment_follows_published_digest_only_on_main(self):
+        result, trace = self.probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = trace.index('node scripts/ci-deploy.mjs record')
+        deploy = trace.index('node scripts/ci-deploy.mjs deploy')
+        self.assertLess(trace.index('docker push'), record)
+        self.assertLess(trace.index('docker manifest inspect'), record)
+        self.assertLess(record, deploy)
+        # latest may only move after the digest behind it is verified, and the
+        # production deployment must wait until every push of this run finished.
+        self.assertLess(record, trace.rindex('docker push'))
+        self.assertLess(trace.rindex('docker push'), deploy)
+
+    def test_feature_branch_never_requests_deployment(self):
+        result, trace = self.probe(ref='refs/heads/feature')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('node scripts/ci-deploy.mjs record', trace)
+        self.assertNotIn('node scripts/ci-deploy.mjs deploy', trace)
+
+    def test_receipt_records_digest_not_tag(self):
+        result, trace = self.probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('sha256:' + 'b' * 64, result.stdout)
 
     def test_feature_branch_publishes_only_candidate(self):
         result, trace = self.probe(ref='refs/heads/feature')
