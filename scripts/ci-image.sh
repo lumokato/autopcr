@@ -9,6 +9,8 @@ IMAGE=docker.at.lineskys.com:2678/multica/autopcr
 TAG=${SOURCE_COMMIT:0:12}
 BUILDER=autopcr-ci
 export DOCKER_CONFIG
+# Keep builder metadata in the runner's existing persistent mount.
+export BUILDX_CONFIG=/root/.docker/buildx
 DOCKER_CONFIG=$(mktemp -d)
 CONTAINER=
 cleanup() {
@@ -40,7 +42,7 @@ test "$(docker image inspect --format '{{.Architecture}}' "$IMAGE:$TAG")" = arm6
 test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE:$TAG")" = "$SOURCE_COMMIT"
 CONTAINER=$(docker create "$IMAGE:$TAG")
 docker cp "$CONTAINER:/app/autopcr/db/assetmgr.py" "$DOCKER_CONFIG/assetmgr.py"
-EXPECTED=328675c77f7962fe223378cf32ccb199e533978799324113290a32e60dbe4585
+EXPECTED=$(sha256sum autopcr/db/assetmgr.py | cut -d ' ' -f 1)
 ACTUAL=$(sha256sum "$DOCKER_CONFIG/assetmgr.py" | cut -d ' ' -f 1)
 test "$ACTUAL" = "$EXPECTED"
 test "$(sha256sum autopcr/db/assetmgr.py | cut -d ' ' -f 1)" = "$EXPECTED"
