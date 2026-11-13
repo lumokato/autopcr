@@ -56,16 +56,20 @@ const request = async (path, body) => {
     const image = scenario.runningImage ?? (deployed ? 'IMAGE_CONFIG_PLACEHOLDER' : 'OLD_CONFIG_PLACEHOLDER');
     return {result: {data: {json: {Image: image, RestartCount: 0, State: {Running: scenario.containerStopped ? false : true}}}}};
   }
+  if (op === 'trpc/deployment.readLogs') {
+    return {result: {data: {json: 'Initializing deployment\nImage x Error unauthorized: unauthorized to access repository: multica/autopcr, action: pull\n'}}};
+  }
   if (op === 'trpc/deployment.allByCompose') {
     if (scenario.driftField) return {result: {data: {json: []}}};
     const started = deployed && !scenario.deploymentNeverAppears;
     const items = [{deploymentId: 'old', status: 'done', createdAt: '2026-11-13T09:59:38.707Z', description: 'manual'}];
     if (started) {
+      if (scenario.twoDeployments) items.push({deploymentId: 'other', status: 'running', createdAt: '2026-11-13T14:00:01.000Z', description: 'Commit: manual'});
       items.push({
         deploymentId: 'new1',
         status: scenario.deployStatus || 'done',
         createdAt: '2026-11-13T14:00:00.000Z',
-        description: scenario.unrelatedDeployment ? 'Unrelated manual deploy' : (deployBody?.description || ''),
+        description: 'Commit: ' + 'SOURCE_PLACEHOLDER',
       });
     }
     return {result: {data: {json: items}}};
@@ -136,15 +140,17 @@ class ReleaseGate(unittest.TestCase):
         # The recovery point must not have been promoted by this failed attempt.
         self.assertNotIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE, self.env_lines(outcome))
 
-    def test_deployment_not_bound_to_this_run_fails(self):
-        outcome = self.run_scenario(unrelatedDeployment=True)
+    def test_ambiguous_deployments_fail_instead_of_guessing(self):
+        # A record that this run did not create (Dokploy rewrites title/description) plus our
+        # own would leave two candidates; the run must refuse rather than pick one.
+        outcome = self.run_scenario(twoDeployments=True)
         self.assertFalse(outcome['ok'])
-        self.assertIn('did not finish', outcome['error'])
+        self.assertIn('refusing to guess', outcome['error'])
 
     def test_missing_deployment_record_fails(self):
         outcome = self.run_scenario(deploymentNeverAppears=True)
         self.assertFalse(outcome['ok'])
-        self.assertIn('did not finish', outcome['error'])
+        self.assertIn('No deployment from this run finished', outcome['error'])
 
     def test_stopped_container_fails(self):
         outcome = self.run_scenario(containerStopped=True)
@@ -180,6 +186,7 @@ class ReleaseGate(unittest.TestCase):
         outcome = self.run_scenario(deployStatus='error', env=start)
         self.assertFalse(outcome['ok'])
         self.assertIn('deployment failed', outcome['error'])
+        self.assertIn('unauthorized to access repository', outcome['error'])
         self.assertIn('AUTOPCR_PREVIOUS_IMAGE=' + FALLBACK, self.env_lines(outcome))
         self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE_A, self.env_lines(outcome))
         # A failed attempt writes neither the recovery point nor its config.

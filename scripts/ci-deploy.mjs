@@ -47,6 +47,22 @@ export function setEnv(text, values) {
   return [...rest, ...keys.map(key => `${key}=${values[key]}`), ''].join('\n');
 }
 
+// Only diagnostic lines, so a deploy failure is actionable without dumping the whole log
+// (it also carries the clone URL, which Dokploy already masks).
+async function failureDetail(trpc, deployment) {
+  const stored = String(deployment.errorMessage || '').trim();
+  if (stored) return ' — ' + stored;
+  try {
+    const log = await trpc('deployment.readLogs', { deploymentId: deployment.deploymentId });
+    const lines = String(log || '').split(/\r?\n/)
+      .filter(line => /error|unauthorized|denied|failed|no such/i.test(line))
+      .map(line => line.trim()).filter(Boolean);
+    return lines.length ? ' — ' + lines.slice(-2).join(' | ').slice(0, 600) : '';
+  } catch {
+    return ' — log unavailable';
+  }
+}
+
 // Writes env and rereads it; an unverified write never counts as done.
 async function persistEnv({ request, before, env }) {
   const body = { composeId: COMPOSE_ID };
@@ -123,15 +139,17 @@ export async function release({ env, receipt, request, rollback = false, now = D
   // Step 1: point compose at the target only. The recovery point stays where it was.
   let state = await persistEnv({ request, before, env: setEnv(before.env, { AUTOPCR_IMAGE: target }) });
 
-  // The deployment is bound by a marker this run writes, never by timestamp order.
-  const marker = 'autopcr-ci ' + String(env.SOURCE_COMMIT || 'rollback').slice(0, 12) + ' ' + now();
+  // Dokploy overwrites title and description from git state, so the only identifier this run
+  // can claim is the deployment record that did not exist before the request. Exactly one may
+  // appear; two means another writer queued work and this run must not guess.
+  const knownIds = new Set(((await trpc('deployment.allByCompose', { composeId: COMPOSE_ID })) || []).map(d => d.deploymentId));
   const startedAt = now();
   const accepted = await request('compose.deploy', {
     composeId: COMPOSE_ID,
     title: rollback ? 'AutoPCR rollback to ' + target.slice(-12) : 'AutoPCR deploy ' + String(receipt.source_sha || '').slice(0, 12),
-    description: marker + ' image=' + target,
+    description: 'image=' + target,
   });
-  const knownId = accepted?.deploymentId || accepted?.id;
+  const acceptedId = accepted?.deploymentId || accepted?.id;
 
   const deadline = startedAt + timeoutMs;
   let deployment;
@@ -139,11 +157,16 @@ export async function release({ env, receipt, request, rollback = false, now = D
     await sleep(10000);
     const items = await trpc('deployment.allByCompose', { composeId: COMPOSE_ID });
     requireThat(Array.isArray(items), 'Deployment query unavailable');
-    deployment = items.find(d => knownId ? d.deploymentId === knownId : String(d.description || '').includes(marker));
-    if (deployment?.status === 'error') throw new Error('Dokploy deployment failed: ' + deployment.deploymentId);
+    const byId = acceptedId ? items.find(d => d.deploymentId === acceptedId) : undefined;
+    const fresh = items.filter(d => !knownIds.has(d.deploymentId));
+    requireThat(byId || fresh.length <= 1, 'More than one deployment started during this run; refusing to guess which one is ours');
+    deployment = byId || fresh[0];
+    if (deployment?.status === 'error') {
+      throw new Error('Dokploy deployment failed: ' + deployment.deploymentId + (await failureDetail(trpc, deployment)));
+    }
     if (deployment?.status === 'done') break;
   }
-  requireThat(deployment?.status === 'done', 'Deployment bound to this run did not finish within ' + timeoutMs + 'ms');
+  requireThat(deployment?.status === 'done', 'No deployment from this run finished within ' + timeoutMs + 'ms');
 
   // Step 2: only a container running the verified image config counts as success. This holds
   // for rollback too: "different from before" would accept a container that failed to move.
