@@ -57,7 +57,8 @@ const request = async (path, body) => {
     return {result: {data: {json: {Image: image, RestartCount: 0, State: {Running: scenario.containerStopped ? false : true}}}}};
   }
   if (op === 'trpc/deployment.readLogs') {
-    return {result: {data: {json: 'Initializing deployment\nImage x Error unauthorized: unauthorized to access repository: multica/autopcr, action: pull\n'}}};
+    const line = scenario.logLine || 'Initializing deployment\nImage x Error unauthorized: unauthorized to access repository: multica/autopcr, action: pull\n';
+    return {result: {data: {json: line}}};
   }
   if (op === 'trpc/deployment.allByCompose') {
     if (scenario.driftField) return {result: {data: {json: []}}};
@@ -66,8 +67,9 @@ const request = async (path, body) => {
     if (started) {
       if (scenario.twoDeployments) items.push({deploymentId: 'other', status: 'running', createdAt: '2026-11-13T14:00:01.000Z', description: 'Commit: manual'});
       items.push({
-        deploymentId: 'new1',
+        deploymentId: scenario.recordId || 'new1',
         status: scenario.deployStatus || 'done',
+        errorMessage: scenario.errorMessage || null,
         createdAt: '2026-11-13T14:00:00.000Z',
         description: 'Commit: ' + 'SOURCE_PLACEHOLDER',
       });
@@ -150,7 +152,7 @@ class ReleaseGate(unittest.TestCase):
     def test_missing_deployment_record_fails(self):
         outcome = self.run_scenario(deploymentNeverAppears=True)
         self.assertFalse(outcome['ok'])
-        self.assertIn('No deployment from this run finished', outcome['error'])
+        self.assertIn('No deployment from this run was created', outcome['error'])
 
     def test_stopped_container_fails(self):
         outcome = self.run_scenario(containerStopped=True)
@@ -244,6 +246,30 @@ class ReleaseGate(unittest.TestCase):
         self.assertFalse(outcome['ok'])
         self.assertIn('No recovery point', outcome['error'])
         self.assertNotIn('compose.deploy', self.ops(outcome))
+
+
+    def test_explicit_deployment_id_is_never_substituted(self):
+        # Dokploy returned an id; a different new record finishing must not be accepted.
+        outcome = self.run_scenario(deployResponse={'deploymentId': 'expected-but-missing'})
+        self.assertFalse(outcome['ok'])
+        self.assertIn('never appeared', outcome['error'])
+        self.assertNotIn('AUTOPCR_CONFIRMED_IMAGE=', self.env_lines(outcome))
+
+    def test_failure_detail_redacts_url_credentials(self):
+        outcome = self.run_scenario(deployStatus='error',
+                                    errorMessage='Error https://bot:hunter2@example.invalid/repo failed to clone')
+        self.assertFalse(outcome['ok'])
+        self.assertNotIn('hunter2', outcome['error'])
+        self.assertIn('***@', outcome['error'])
+        self.assertIn('category:', outcome['error'])
+
+    def test_failure_detail_redacts_log_secrets(self):
+        outcome = self.run_scenario(deployStatus='error',
+                                    logLine='Error https://bot:hunter2@example.invalid/repo failed?token=abc123 '
+                                            + 'Authorization: Bearer zzz999 \n')
+        self.assertFalse(outcome['ok'])
+        for secret in ('hunter2', 'abc123', 'zzz999'):
+            self.assertNotIn(secret, outcome['error'])
 
 
 class ManifestReceipt(unittest.TestCase):
