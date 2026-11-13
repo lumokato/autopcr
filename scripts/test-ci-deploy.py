@@ -13,6 +13,12 @@ OLD_CONFIG = 'sha256:' + '0' * 64
 FALLBACK = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:002ab1c19cf1dfa04457ed04541cd560f11ec346a9c3364a2ea314fca2286927'
 IMAGE_B = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:' + 'c' * 64
 IMAGE_A = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:' + 'd' * 64
+# Each registry digest resolves to its own manifest config; the container reports the latter.
+FALLBACK_CONFIG = 'sha256:' + '9' * 64
+# Bootstrap config the script seeds for the pinned digest when no confirmed config is stored.
+BOOTSTRAP_CONFIG = 'sha256:d7d7e0553fd671416450b68dce67c6a0916bdca22189963645a7cfaf037ca747'
+A_CONFIG = 'sha256:' + '1' * 64
+B_CONFIG = 'sha256:' + '2' * 64
 
 HARNESS = r'''
 import {release} from './scripts/ci-deploy.mjs';
@@ -106,10 +112,13 @@ class ReleaseGate(unittest.TestCase):
         self.assertEqual(outcome['result']['previous_image'], FALLBACK)
         self.assertEqual(outcome['result']['confirmed_image'], IMAGE)
         self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_CONFIRMED_CONFIG=' + CONFIG, self.env_lines(outcome))
         self.assertIn('AUTOPCR_PREVIOUS_IMAGE=' + FALLBACK, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_PREVIOUS_CONFIG=' + BOOTSTRAP_CONFIG, self.env_lines(outcome))
         self.assertIn('AUTOPCR_CRON_ENABLED=true', self.env_lines(outcome))
         # Never claim success before the container inspect matches the receipt.
-        self.assertLess(self.ops(outcome).index('compose.deploy'), self.ops(outcome).index('trpc/docker.getConfig'))
+        ops = self.ops(outcome)
+        self.assertLess(ops.index('compose.deploy'), len(ops) - 1 - ops[::-1].index('trpc/docker.getConfig'))
 
     def test_feature_branch_writes_nothing(self):
         program = HARNESS.replace("GITHUB_REF: 'refs/heads/main'", "GITHUB_REF: 'refs/heads/feature'")
@@ -173,6 +182,9 @@ class ReleaseGate(unittest.TestCase):
         self.assertIn('deployment failed', outcome['error'])
         self.assertIn('AUTOPCR_PREVIOUS_IMAGE=' + FALLBACK, self.env_lines(outcome))
         self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE_A, self.env_lines(outcome))
+        # A failed attempt writes neither the recovery point nor its config.
+        self.assertNotIn('AUTOPCR_PREVIOUS_CONFIG=', self.env_lines(outcome))
+        self.assertNotIn('AUTOPCR_CONFIRMED_CONFIG=', self.env_lines(outcome))
 
     def test_repeat_of_confirmed_candidate_keeps_older_recovery_point(self):
         start = 'AUTOPCR_IMAGE=' + IMAGE + '\nAUTOPCR_CONFIRMED_IMAGE=' + IMAGE + '\nAUTOPCR_PREVIOUS_IMAGE=' + IMAGE_A + '\n'
@@ -181,14 +193,44 @@ class ReleaseGate(unittest.TestCase):
         self.assertIn('AUTOPCR_PREVIOUS_IMAGE=' + IMAGE_A, self.env_lines(outcome))
         self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE, self.env_lines(outcome))
 
-    def test_rollback_returns_to_recorded_recovery_point(self):
-        start = 'AUTOPCR_IMAGE=' + IMAGE + '\nAUTOPCR_CONFIRMED_IMAGE=' + IMAGE + '\nAUTOPCR_PREVIOUS_IMAGE=' + FALLBACK + '\n'
-        outcome = self.run_scenario(rollback=True, env=start)
+    def test_rollback_succeeds_only_running_the_recovery_target(self):
+        start = ('AUTOPCR_IMAGE=' + IMAGE + '\nAUTOPCR_CONFIRMED_IMAGE=' + IMAGE
+                 + '\nAUTOPCR_CONFIRMED_CONFIG=' + CONFIG
+                 + '\nAUTOPCR_PREVIOUS_IMAGE=' + FALLBACK + '\nAUTOPCR_PREVIOUS_CONFIG=' + FALLBACK_CONFIG + '\n')
+        outcome = self.run_scenario(rollback=True, env=start, runningImage=FALLBACK_CONFIG)
         self.assertTrue(outcome['ok'], outcome.get('error'))
         self.assertEqual(outcome['result']['image'], FALLBACK)
+        self.assertEqual(outcome['result']['container_image'], FALLBACK_CONFIG)
+        self.assertEqual(outcome['result']['image_config'], FALLBACK_CONFIG)
         self.assertIn('AUTOPCR_IMAGE=' + FALLBACK, self.env_lines(outcome))
         self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + FALLBACK, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_CONFIRMED_CONFIG=' + FALLBACK_CONFIG, self.env_lines(outcome))
         self.assertIn('AUTOPCR_PREVIOUS_IMAGE=' + IMAGE, self.env_lines(outcome))
+
+    def test_rollback_still_running_old_image_fails(self):
+        # Container recreated, deployment done, but the old image is still the one running:
+        # "different from before" would have accepted this, comparing against the target config
+        # does not.
+        start = ('AUTOPCR_IMAGE=' + IMAGE_B + '\nAUTOPCR_CONFIRMED_IMAGE=' + IMAGE_B
+                 + '\nAUTOPCR_CONFIRMED_CONFIG=' + B_CONFIG
+                 + '\nAUTOPCR_PREVIOUS_IMAGE=' + FALLBACK + '\nAUTOPCR_PREVIOUS_CONFIG=' + FALLBACK_CONFIG + '\n')
+        outcome = self.run_scenario(rollback=True, env=start, runningImage=B_CONFIG)
+        self.assertFalse(outcome['ok'])
+        self.assertIn('is not the verified image', outcome['error'])
+        self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE_B, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_CONFIRMED_CONFIG=' + B_CONFIG, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_PREVIOUS_IMAGE=' + FALLBACK, self.env_lines(outcome))
+        self.assertIn('AUTOPCR_PREVIOUS_CONFIG=' + FALLBACK_CONFIG, self.env_lines(outcome))
+
+    def test_rollback_without_verified_target_config_refuses(self):
+        start = ('AUTOPCR_IMAGE=' + IMAGE + '\nAUTOPCR_CONFIRMED_IMAGE=' + IMAGE
+                 + '\nAUTOPCR_CONFIRMED_CONFIG=' + CONFIG + '\nAUTOPCR_PREVIOUS_IMAGE=' + FALLBACK + '\n')
+        outcome = self.run_scenario(rollback=True, env=start, runningImage=FALLBACK_CONFIG)
+        self.assertFalse(outcome['ok'])
+        self.assertIn('No verified image config recorded', outcome['error'])
+        self.assertNotIn('compose.deploy', self.ops(outcome))
+        self.assertNotIn('compose.update', self.ops(outcome))
+        self.assertIn('AUTOPCR_CONFIRMED_IMAGE=' + IMAGE, self.env_lines(outcome))
 
     def test_rollback_without_recovery_point_refuses(self):
         outcome = self.run_scenario(rollback=True, env='AUTOPCR_IMAGE=' + IMAGE + '\n')

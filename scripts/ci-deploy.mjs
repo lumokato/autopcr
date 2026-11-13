@@ -10,6 +10,9 @@ export const SERVICE = 'autopcr';
 // Registry digest verified and running before this pipeline existed; also the recovery floor.
 export const FALLBACK_IMAGE = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:002ab1c19cf1dfa04457ed04541cd560f11ec346a9c3364a2ea314fca2286927';
 const REGISTRY = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:';
+// Manifest config of FALLBACK_IMAGE; verified by container inspect on the production service
+// on 2026-11-13. A registry digest and this config are different identifiers and never compare.
+export const FALLBACK_CONFIG = 'sha256:d7d7e0553fd671416450b68dce67c6a0916bdca22189963645a7cfaf037ca747';
 // Dokploy replaces every field it receives, so unrelated fields are echoed back unchanged.
 export const PRESERVED_FIELDS = ['name', 'appName', 'description', 'composeFile', 'sourceType', 'composeType',
   'repository', 'owner', 'branch', 'customGitUrl', 'customGitBranch', 'composePath', 'autoDeploy',
@@ -96,15 +99,26 @@ export async function release({ env, receipt, request, rollback = false, now = D
   // rollback returns to. Neither moves until a deployment is verified, so a failed or
   // repeated attempt cannot consume the recovery point.
   const confirmed = envValue(before.env, 'AUTOPCR_CONFIRMED_IMAGE') || FALLBACK_IMAGE;
+  const confirmedConfig = envValue(before.env, 'AUTOPCR_CONFIRMED_CONFIG') || FALLBACK_CONFIG;
+  const rollbackConfig = envValue(before.env, 'AUTOPCR_PREVIOUS_CONFIG');
   const rollbackPoint = envValue(before.env, 'AUTOPCR_PREVIOUS_IMAGE');
   const declared = envValue(before.env, 'AUTOPCR_IMAGE') || FALLBACK_IMAGE;
   requireThat(isImmutableImage(confirmed), 'Confirmed image is not an immutable reference');
   requireThat(isImmutableImage(declared), 'Declared image is not an immutable reference');
   const target = rollback ? rollbackPoint : receipt.image;
   requireThat(isImmutableImage(target), rollback ? 'No recovery point recorded; refusing to guess' : 'Target image is not immutable');
+  // The config travels with the reference, recorded when that image was verified; a rollback
+  // without one is refused before any write instead of being checked against a guess.
+  const targetConfig = rollback ? envValue(before.env, 'AUTOPCR_PREVIOUS_CONFIG') : receipt.image_config;
+  requireThat(/^sha256:[0-9a-f]{64}$/.test(targetConfig || ''), rollback
+    ? 'No verified image config recorded for the recovery point; refusing to guess'
+    : 'No verified image config for the target image');
 
   const containersBefore = await trpc('docker.getContainersByAppNameMatch', { appName: APP_NAME, appType: 'docker-compose' });
   const previousContainer = (containersBefore || []).find(c => c.name === SERVICE && c.state === 'running')?.containerId;
+  // Observed, not assumed: the config of the image actually running before this attempt.
+  const previousInspect = previousContainer ? await trpc('docker.getConfig', { containerId: previousContainer }) : null;
+  const previousConfig = /^sha256:[0-9a-f]{64}$/.test(previousInspect?.Image || '') ? previousInspect.Image : undefined;
 
   // Step 1: point compose at the target only. The recovery point stays where it was.
   let state = await persistEnv({ request, before, env: setEnv(before.env, { AUTOPCR_IMAGE: target }) });
@@ -131,23 +145,30 @@ export async function release({ env, receipt, request, rollback = false, now = D
   }
   requireThat(deployment?.status === 'done', 'Deployment bound to this run did not finish within ' + timeoutMs + 'ms');
 
-  // Step 2: only a container running the verified image config counts as success.
+  // Step 2: only a container running the verified image config counts as success. This holds
+  // for rollback too: "different from before" would accept a container that failed to move.
   const container = await verifyContainer({
     trpc,
-    expectedConfig: rollback ? null : receipt.image_config,
+    expectedConfig: targetConfig,
     previousContainer,
     service: SERVICE,
   });
-  if (rollback) {
-    requireThat(container.image !== confirmed, 'Rollback did not change the running image; check the recovery point');
-  }
 
   // Step 3: promote the verified image and move the recovery point in one verified write.
   const nextPrevious = rollback ? declared : (target === confirmed ? rollbackPoint : confirmed);
+  const nextPreviousConfig = rollback
+    ? (previousConfig || undefined)
+    : (target === confirmed ? rollbackConfig : confirmedConfig);
   state = await persistEnv({
     request,
     before: state,
-    env: setEnv(state.env, { AUTOPCR_IMAGE: target, AUTOPCR_CONFIRMED_IMAGE: target, AUTOPCR_PREVIOUS_IMAGE: nextPrevious }),
+    env: setEnv(state.env, {
+      AUTOPCR_IMAGE: target,
+      AUTOPCR_CONFIRMED_IMAGE: target,
+      AUTOPCR_CONFIRMED_CONFIG: targetConfig,
+      AUTOPCR_PREVIOUS_IMAGE: nextPrevious,
+      AUTOPCR_PREVIOUS_CONFIG: nextPreviousConfig,
+    }),
   });
 
   return {
@@ -155,7 +176,7 @@ export async function release({ env, receipt, request, rollback = false, now = D
     image: target,
     previous_image: nextPrevious || null,
     confirmed_image: target,
-    image_config: rollback ? null : receipt.image_config,
+    image_config: targetConfig,
     source_sha: rollback ? null : receipt.source_sha,
     deployment_id: deployment.deploymentId,
     deployment_status: deployment.status,
@@ -209,7 +230,9 @@ async function main() {
       compose_id: COMPOSE_ID, status: state.composeStatus,
       image: envValue(state.env, 'AUTOPCR_IMAGE') || null,
       confirmed_image: envValue(state.env, 'AUTOPCR_CONFIRMED_IMAGE') || null,
+      confirmed_config: envValue(state.env, 'AUTOPCR_CONFIRMED_CONFIG') || null,
       previous_image: envValue(state.env, 'AUTOPCR_PREVIOUS_IMAGE') || null,
+      previous_config: envValue(state.env, 'AUTOPCR_PREVIOUS_CONFIG') || null,
       containers: running.map(c => ({ containerId: c.containerId, state: c.state, status: c.status })),
       running_image: inspect?.result?.data?.json?.Image || null,
     }));
