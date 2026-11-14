@@ -28,3 +28,6 @@ debug/
 .claude/
 /test/
 /tests/
+
+# CI digest receipt (written by scripts/ci-image.sh)
+ci-image-receipt.json
