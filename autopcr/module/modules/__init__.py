@@ -279,6 +279,7 @@ planning_modules = ModuleList(
     '规划',
     'planning',
     [
+        role_mastery_calculation,
         get_need_memory,
         get_need_pure_memory,
         get_need_sp_memory,
