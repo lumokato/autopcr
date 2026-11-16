@@ -16,14 +16,17 @@ RUN test "$TARGETARCH" = arm64
 COPY requirements.txt /requirements.txt
 # Bookworm has glibc 2.36. Explicit --platform does not expand older glibc tags,
 # so include the compatible range (UnityPy publishes a 2_17-only wheel).
+# zhconv 1.4.3 ships only an sdist. Build its pure-Python wheel natively;
+# the target install below still accepts only wheels compatible with ARM64.
 RUN pip install --no-cache-dir --upgrade pip && \
+    pip wheel --no-cache-dir --no-deps --wheel-dir /wheels zhconv==1.4.3 && \
     set -- --platform manylinux2014_aarch64 && \
     for minor in $(seq 17 36); do \
       set -- "$@" --platform "manylinux_2_${minor}_aarch64"; \
     done && \
     pip install --no-cache-dir --no-compile --only-binary=:all: "$@" \
       --implementation cp --python-version 310 --abi cp310 \
-      --target /deps -r /requirements.txt
+      --find-links /wheels --target /deps -r /requirements.txt
 RUN test -f /usr/share/zoneinfo/Asia/Shanghai
 ARG AUTOPCR_WEB_COMMIT
 WORKDIR /app
