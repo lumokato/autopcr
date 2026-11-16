@@ -1,97 +1,48 @@
+# Native build stages produce assets and target wheels without executing ARM code.
 ARG AUTOPCR_WEB_COMMIT=66b69f8d563185a28b836d77fc426463da1affc8
-
-# 固定前端源码版本，并叠加与本仓库后端协议配套的界面修改。
-
-FROM node:22-bookworm-slim AS frontend-builder
-
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS frontend-builder
 ARG AUTOPCR_WEB_COMMIT
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && npm install --global pnpm@11.9.0
-
+RUN npm install --global pnpm@11.9.0
 WORKDIR /web
-
-RUN curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 --max-time 180 \
-        "https://github.com/Lanly109/AutoPCR_Web/archive/${AUTOPCR_WEB_COMMIT}.tar.gz" \
-        -o /tmp/autopcr-web.tar.gz \
-    && tar -xzf /tmp/autopcr-web.tar.gz --strip-components=1 -C /web \
-    && rm /tmp/autopcr-web.tar.gz
-
+COPY frontend/upstream/ ./
 COPY frontend/overrides/pnpm-workspace.yaml ./pnpm-workspace.yaml
 RUN pnpm install --frozen-lockfile
-
 COPY frontend/overrides/src/ ./src/
 RUN pnpm run build
 
-# 阶段1：构建工具和依赖安装
-FROM python:3.10-slim AS tools
-
-# 声明获取 Docker 自动注入的架构参数
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370 AS builder
 ARG TARGETARCH
-
-RUN apt-get update \
-    && apt-get upgrade -y \
-    # 基础编译依赖（所有架构必须）
-    && apt-get install -y build-essential libssl-dev pkg-config \
-    # 动态判断架构：仅 ARM64 安装 Rust
-    && if [ "$TARGETARCH" = "arm64" ]; then \
-        echo "===== Installing Rust for ARM64 =====" \
-        && apt-get install -y curl \
-        && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
-        && . "$HOME/.cargo/env" \
-        && rustup update stable \
-        && rustup default stable; \
-    fi \
-    # 统一清理缓存
-    && apt-get purge -y --auto-remove curl \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* \
-    && rm -rf /tmp/* /var/tmp/*
-
-# 阶段2：安装 Python 依赖和字体
-FROM tools AS builder
-
-# 确保 Cargo 在 PATH 中
-ENV PATH="/root/.cargo/bin:${PATH}"
-
-# 安装依赖
-COPY ./requirements.txt .
-
-RUN pip install --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
-# 阶段3：最终镜像
-FROM python:3.10-slim
-
+RUN test "$TARGETARCH" = arm64
+COPY requirements.txt /requirements.txt
+# Bookworm has glibc 2.36. Explicit --platform does not expand older glibc tags,
+# so include the compatible range (UnityPy publishes a 2_17-only wheel).
+RUN pip install --no-cache-dir --upgrade pip && \
+    set -- --platform manylinux2014_aarch64 && \
+    for minor in $(seq 17 36); do \
+      set -- "$@" --platform "manylinux_2_${minor}_aarch64"; \
+    done && \
+    pip install --no-cache-dir --no-compile --only-binary=:all: "$@" \
+      --implementation cp --python-version 310 --abi cp310 \
+      --target /deps -r /requirements.txt
+RUN test -f /usr/share/zoneinfo/Asia/Shanghai
 ARG AUTOPCR_WEB_COMMIT
-
-ENV PYTHONIOENCODING=utf-8
-
-LABEL org.opencontainers.image.autopcr-web-commit="$AUTOPCR_WEB_COMMIT" \
-      org.opencontainers.image.autopcr-web-overlay="execution-mode-20261001"
-
-# 设置时区
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends tzdata && \
-    cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
-    echo "Asia/Shanghai" > /etc/timezone && \
-    rm -rf /var/lib/apt-get/lists/*
-
 WORKDIR /app
-
-# 仅复制依赖
-COPY --from=builder /usr/local/lib/python3.10/site-packages /usr/local/lib/python3.10/site-packages
-
-# 复制项目代码
 COPY . .
-
-# 使用已锁定源码构建的前端，避免未发布到 Release 的功能在镜像中丢失。
-COPY --from=frontend-builder /web/dist ./autopcr/http_server/ClientApp
 RUN printf 'source-%s+autopcr-overlay\n' "$AUTOPCR_WEB_COMMIT" \
-        > ./autopcr/http_server/client_version \
-    && rm -rf ./frontend
+      > autopcr/http_server/client_version && rm -rf frontend
 
+# No RUN instructions below: Tianjin's unprivileged LXC has no binfmt support.
+FROM mirror.gcr.io/library/python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370
+ARG AUTOPCR_WEB_COMMIT
+ARG SOURCE_COMMIT
+ENV PYTHONIOENCODING=utf-8 TZ=Asia/Shanghai
+LABEL org.opencontainers.image.revision="$SOURCE_COMMIT" \
+      org.opencontainers.image.autopcr-web-commit="$AUTOPCR_WEB_COMMIT" \
+      org.opencontainers.image.autopcr-web-overlay="execution-mode-20261001"
+COPY --from=builder /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
+COPY --from=builder /deps/ /usr/local/lib/python3.10/site-packages/
+WORKDIR /app
+COPY --from=builder /app/ ./
+COPY --from=frontend-builder /web/dist ./autopcr/http_server/ClientApp
 EXPOSE 13200
-
 CMD ["python3", "_httpserver_test.py"]
