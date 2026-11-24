@@ -1,0 +1,11 @@
+"""Client pool settings shared by the runtime and offline preflight."""
+
+CLIENT_POOL_SIZE_MAX = 100
+CLIENT_POOL_MAX_CLIENT_ALIVE = 10
+CLIENT_POOL_MAX_FARMER_CLIENT_ALIVE = 2
+MAX_API_RUNNING = 8
+
+BSDK = '官服'
+QSDK = '渠道服'
+BSDKNOLOGIN = '官服免登录'
+CHANNEL_OPTION = [BSDK, QSDK, BSDKNOLOGIN]
