@@ -55,6 +55,28 @@ class ConfigCheckTest(unittest.TestCase):
                 self.save()
                 self.assertTrue(any(level == 'ERROR' and field in msg for level, msg in check(self.env)))
 
+    def test_batch_file_and_cron_switches(self):
+        batch = self.user / 'BATCH_RUNNER.json'
+        for content, detail in [('{', 'JSON'), ('[]', 'JSON'),
+                                ('{"batch_accounts":"one"}', 'batch_accounts'),
+                                ('{"config":{"cron6":1}}', 'config.cron6')]:
+            with self.subTest(content=content):
+                batch.write_text(content)
+                result = self.run_cli()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('BATCH_RUNNER', result.stdout)
+                self.assertIn(detail, result.stdout)
+        batch.write_text('{"batch_accounts":["one"],"config":{"cron6":false}}')
+        self.assertEqual(self.run_cli().returncode, 0)
+        for i in range(1, 7):
+            key = f'cron{i}'
+            with self.subTest(key=key):
+                self.data['config'] = {key: 'false'}
+                self.save()
+                result = self.run_cli()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f'config.{key} 必须为布尔值', result.stdout)
+
     def test_duplicate_redacted_exit(self):
         self.save('two')
         result = self.run_cli()

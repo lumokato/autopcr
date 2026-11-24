@@ -10,6 +10,7 @@ from . import pool_settings as pool
 ROOT = Path(__file__).resolve().parent.parent
 BOOL_VALUES = {'1', '0', 'yes', 'no', 'on', 'off', 'true', 'false', 't', 'f', 'y', 'n'}
 SWITCHES = ('jjc_daily', 'pjjc_daily', 'jjc_reward', 'clan_battle_knive',
+            *(f'cron{i}' for i in range(1, 7)),
             *(f'clanbattle_run_cron{i}' for i in range(1, 5)))
 
 
@@ -77,6 +78,10 @@ def account_errors(data, seen):
         seen.add(identity)
     if not isinstance(data.get('password'), str) or not data['password']:
         yield 'password 必须为非空字符串'
+    yield from module_errors(data)
+
+
+def module_errors(data):
     config = data.get('config', {})
     if not isinstance(config, dict):
         yield 'config 必须为对象'
@@ -105,6 +110,17 @@ def account_results(root):
         except (OSError, ValueError, RecursionError):
             yield 'ERROR', f'{label} secret 无法读取为 JSON 对象'
         for path in sorted(user.iterdir()):
+            if path.name == 'BATCH_RUNNER.json':
+                try:
+                    batch = read_object(path)
+                    aliases = batch.get('batch_accounts', [])
+                    if not isinstance(aliases, list) or not all(isinstance(alias, str) for alias in aliases):
+                        yield 'ERROR', f'{label} BATCH_RUNNER.batch_accounts 必须为字符串列表'
+                    for detail in module_errors(batch):
+                        yield 'ERROR', f'{label} BATCH_RUNNER {detail}'
+                except (OSError, ValueError, RecursionError):
+                    yield 'ERROR', f'{label} BATCH_RUNNER 无法读取为 JSON 对象'
+                continue
             if not path.name.endswith('.json') or path.name.startswith('BATCH_RUNNER'):
                 continue
             count += 1
