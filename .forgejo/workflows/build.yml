@@ -2,6 +2,7 @@ name: Build AutoPCR
 on:
   push:
     branches: ['**']
+  workflow_dispatch:
 concurrency:
   group: autopcr-image
   cancel-in-progress: false
@@ -33,7 +34,15 @@ jobs:
           git -c credential.helper= -c "http.extraheader=Authorization: token ${JOB_TOKEN}" fetch --no-tags origin "$SOURCE_COMMIT"
           git checkout -q --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+      - name: Read-only Dokploy preflight in actual job container
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          DOKPLOY_API_URL: ${{ secrets.DOKPLOY_API_URL }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+        run: node scripts/ci-deploy.mjs preflight
       - name: Build and verify arm64, publish to Harbor, deploy main
+        # Feature pushes and manual dispatch only probe; main push publishes.
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
         env:
           SOURCE_COMMIT: ${{ github.sha }}
           GITHUB_REF: ${{ github.ref }}
