@@ -324,6 +324,10 @@ class ManifestReceipt(unittest.TestCase):
         receipt = self.record(self.inspected(v2=CONFIG, oci=OTHER), image_id=CONFIG)
         self.assertEqual(receipt['error'], 'Registry manifest config descriptors disagree')
 
+    def test_rejects_malformed_config_digest(self):
+        receipt = self.record(self.inspected(v2='not-a-digest'), image_id='not-a-digest')
+        self.assertEqual(receipt['error'], 'Invalid registry config digest')
+
     def test_rejects_non_arm64_registry_platform(self):
         receipt = self.record(self.inspected(v2=CONFIG,
                                              descriptor={'platform': {'architecture': 'amd64', 'os': 'linux'}}))

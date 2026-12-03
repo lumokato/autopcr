@@ -25,11 +25,12 @@ export const isImmutableImage = value => typeof value === 'string' && value.star
 
 // docker manifest inspect reports SchemaV2Manifest for Docker media types and
 // OCIManifest for OCI ones; both carry the same config descriptor.
-export function manifestConfigDigest(manifest) {
+function manifestConfigDigest(manifest) {
   const digests = [manifest?.SchemaV2Manifest?.config?.digest, manifest?.OCIManifest?.config?.digest]
     .filter(value => value !== undefined);
   requireThat(digests.length > 0, 'Registry manifest carries no config descriptor');
   requireThat(digests.every(value => value === digests[0]), 'Registry manifest config descriptors disagree');
+  requireThat(typeof digests[0] === 'string' && /^sha256:[0-9a-f]{64}$/.test(digests[0]), 'Invalid registry config digest');
   return digests[0];
 }
 
