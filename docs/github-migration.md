@@ -1,40 +1,40 @@
-# GitHub migration (LAB-209)
+# GitHub image publication and managed deployment
 
-## Invariants and recovery
+## Fixed boundaries
 
-- Preserve every Forgejo main commit: GitHub `f0fa7480729544dd2551b8bf1f8ec7506475d733` was an ancestor of Forgejo `3fed6086bac0825557e58c86e4fe133e62717f2f` (0/76 divergence). Migration was a normal fast-forward push, without rewriting history. Forgejo remains intact.
-- GitHub `lumokato/autopcr:main` is the sole source of new commits; local remote `forgejo` is archival. LAB-167 retains its original wakeup and backlog lifecycle.
-- Production uses the existing Dokploy compose `rjd_dPj1zszfFF2ocA55v`, persistent data, CPU/memory limits and verified digest receipt. Production builds never run on UK03.
-- GHCR supports only this repository's immutable image references. Harbor immutable references remain accepted for rollback; unrelated namespaces and mutable tags are rejected.
-- PR checks have no production secrets. Releases are serialized, never cancelled while deploying, and require `AUTOPCR_RELEASE_ENABLED=true`, main, the owner repository, and an exact GitHub source match in Dokploy.
+GitHub `lumokato/autopcr:main` contains all Forgejo history. Forgejo is archived; its images remain recovery points. Production is Dokploy compose `rjd_dPj1zszfFF2ocA55v` with GitHub source, main branch and `./docker-compose.yaml`. Keep persistent volumes, limits and confirmed/previous image/config pairs unchanged until a verified deployment completes.
 
-## Implementation choice
+Complete related changes locally, resolve known failures, and run affected checks before one unified delivery. Do not push fragments to observe CI. Inspect triggers before every remote write. Migration/link changes reuse suitable images; a new release requires a matching fixed source revision or a genuinely necessary new image. Never infer account suspension causes.
 
-GitHub's previous workflow attempted amd64 builds, while the current Dockerfile intentionally builds arm64 only. It also called the obsolete deploy webhook. Replace it with an arm64 build and the existing receipt/config-verified Dokploy API release. Use a GitHub-hosted x86 runner to cross-build wheels and assets without running ARM code, retaining the existing pinned amd64 regctl. Publish to the existing public GHCR repository with the job-scoped GITHUB_TOKEN, rather than moving Harbor write credentials. The original Forgejo workflow is manual-only with publication disabled in the migrated source.
+## Resolved transport design
 
-The original `DOKPLOY_AUTOPCR_DEPLOY_URL` secret is unused. It is retained, not rotated or removed.
+GitHub-hosted runners cannot reach the private Dokploy hostname. Pinning the public address changed the observed timeout into HTTP 403 because the existing management boundary denies GitHub's shared egress. Keep that boundary intact: no public API exception, self-hosted public-PR runner, tailnet enrollment or credentials expansion.
 
-## Validation commands
+GitHub Actions publishes an immutable GHCR image and uploads its receipt. It never receives Dokploy secrets or calls Dokploy. An existing authorized operations agent on the Mac management network downloads that exact run's receipt, verifies the source/config/digest, and invokes the existing Dokploy release script. This separates image publication from deployment without introducing a new service or automatic trigger. Read-only `ci-deploy.mjs preflight` from the Mac has succeeded against the exact GitHub source and live container.
+
+## Image build policy
+
+The workflow has only workflow_dispatch. `build_new_image` defaults false. PR, push, merge and tag have no automatic build trigger. The check job runs source tests; only the publication job calls ci-image.sh, building once. AUTOPCR_DEPLOY=false prevents it from contacting Dokploy; the legacy default remains true for existing controlled script consumers.
+
+Before dispatch, verify local changes/configuration/tests, current main SHA, existing runs and matching registry images. If a matching usable image exists, reuse its verified receipt. Otherwise the designated operations owner enables AUTOPCR_RELEASE_ENABLED and dispatches main once with build_new_image=true and source_sha set to the exact verified main SHA. A failure is diagnosed from existing logs before any further execution. Never dispatch to probe connectivity, permissions, links or rules.
+
+## Local verification
 
 ```
-python3 -m compileall -q autopcr tests server.py
-python3 scripts/test-ci-deploy.py -q
 python3 scripts/test-ci-image.py -q
+python3 scripts/test-ci-deploy.py -q
 node --test scripts/test-ci-*.mjs scripts/test-github-migration.mjs
-python3 -m unittest discover -s tests -q
-# The last command needs pydantic; a minimal isolated check environment is sufficient.
 actionlint -shellcheck= .github/workflows/build-and-deploy.yml
+bash -n scripts/ci-image.sh
 ```
 
-Local `uv sync --frozen --no-install-project --python 3.10` encountered cryptography 49 requiring OpenSSL headers on Intel macOS. No dependency/lock changes were made. Configuration tests ran with pydantic installed into this task's isolated Python 3.10 environment. Registry wire integration is opt-in and was skipped locally; real publication is verified by the main release job.
+Tests inject Docker/API fixtures and do not publish images or deploy production. Registry wire testing is opt-in and reports its skip explicitly.
 
-## Integration and production handoff
+## Operations handoff
 
-Review changes locally before publishing. PRs, pushes and merges do not trigger builds. This migration reuses existing images; a new image requires a documented need, successful local checks, and a fixed main revision. The workflow is dispatch-only with build_new_image=false by default. Its check job runs source tests; only the release job builds the image, once. Do not dispatch to validate rules, source links, connectivity or deployment permissions.
-
-1. Retire the old Forgejo Actions release trigger for this archived repository through its native settings without deleting history or artifacts. Read current Dokploy compose and deployment/container state; confirm no active writer. Preserve the current confirmed/previous immutable images and all unrelated fields. Snapshot only necessary restoration information securely, never put env or credential-bearing Git URLs in comments.
-2. Change only AutoPCR customGitUrl to `https://github.com/lumokato/autopcr.git` and autoDeploy to false (the verified CI API owns deployment). Retain sourceType=git, branch main, composePath, env, volumes and limits. Read back exact fields and prove a fresh GitHub source fetch in the actual deployment.
-3. Repository secrets DOKPLOY_API_URL/API_KEY use the existing Dokploy identity. Confirm presence by names only; do not expose values. Set repository variable AUTOPCR_RELEASE_ENABLED=true after source readback. The GitHub workflow must be active (initial history-copy step temporarily disabled it to avoid running obsolete dual-architecture/webhook logic).
-4. First inspect existing runs, logs and images. Reuse a suitable immutable image for migration. Only when a new image is genuinely required and all local prerequisites pass, dispatch Build and deploy once on fixed main with build_new_image=true. A failure requires log diagnosis before further action; do not retry to probe connectivity. Follow the existing Beijing 07:00 exclusion and restore only after 08:00. Read the immutable GHCR receipt, prove anonymous target digest pull from UK03/public registry, and check deployment done, runtime Image=config, revision=merged source, health, public account page and referenced JS.
-5. On failure, retain the current working production instance, report exact stage and forward-fix. Rollback uses the previously verified Harbor digest/config via `node scripts/ci-deploy.mjs rollback`, not Watchtower. Never guess a digest or erase a recovery point.
-6. Update Core's current deployment paragraph with actual verified GitHub source and runtime evidence; historical sections stay historical. Final QA checks both repository migration and GitHub main → image → Dokploy behavior.
+1. Re-read fixed main, current runs, Dokploy state and the exclusive writer. Compare the image source revision with the exact intended release; historical October GHCR images or the existing 3fed608 Harbor image do not represent a newer source SHA.
+2. Reuse a verified matching image, or build the necessary fixed release once. Download `autopcr-image-receipt` from that exact run with gh run download. Confirm receipt.source_sha equals the selected main, immutable GHCR reference belongs to this repository, manifest config and arm64 platform match, and the image is anonymously pullable from UK03. Do not fabricate a receipt from an unverified tag.
+3. From the authorized Mac network, inject the existing Dokploy API identity through the vault loader (never print values). Set GITHUB_REF=refs/heads/main, SOURCE_COMMIT to the fixed SHA, CI_IMAGE_RECEIPT to the downloaded receipt, and DOKPLOY_EXPECTED_GIT_URL=https://github.com/lumokato/autopcr.git. Run `node scripts/ci-deploy.mjs preflight`, then `node scripts/ci-deploy.mjs deploy`. No DOKPLOY_CONNECT_ADDRESS override is required on this network.
+4. Respect the Beijing 07:00 exclusion before deployment; if in that window, operations retains responsibility with a real once-only continuation after 08:00. Never build on the production host.
+5. Read deployment done, runtime Image equal to receipt.image_config, OCI revision equal to selected source, health/restarts, public /daily/account and its actual JavaScript asset. Source, image and process are separate checks. Preserve the previous confirmed image/config as recovery; use the existing rollback script if necessary.
+6. Update Core current deployment facts and hand to independent QA. Keep the workflow build-only and management boundary unchanged. Remove stale mandatory rebuild instructions from maintenance handoffs; future releases follow the same necessity check and managed deployment split.

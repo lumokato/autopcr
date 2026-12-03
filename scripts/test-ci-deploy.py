@@ -55,7 +55,8 @@ const request = async (path, body) => {
   if (op === 'trpc/docker.getConfig') {
     // A recreated container can still run the old image: that must not count as success.
     const image = scenario.runningImage ?? (deployed ? 'IMAGE_CONFIG_PLACEHOLDER' : 'OLD_CONFIG_PLACEHOLDER');
-    return {result: {data: {json: {Image: image, RestartCount: 0, State: {Running: scenario.containerStopped ? false : true}}}}};
+    const revision = scenario.runningRevision ?? 'SOURCE_PLACEHOLDER';
+    return {result: {data: {json: {Image: image, Config: {Labels: {'org.opencontainers.image.revision': revision}}, RestartCount: 0, State: {Running: scenario.containerStopped ? false : true}}}}};
   }
   if (op === 'trpc/deployment.readLogs') {
     const line = scenario.logLine || 'Initializing deployment\nImage x Error unauthorized: unauthorized to access repository: multica/autopcr, action: pull\n';
@@ -115,6 +116,13 @@ class ReleaseGate(unittest.TestCase):
                                     compose={'customGitUrl': 'https://git.at.lineskys.com:2678/lumokato/autopcr.git'})
         self.assertFalse(outcome['ok'])
         self.assertEqual(self.ops(outcome), ['compose.one'])
+
+    def test_wrong_runtime_revision_never_updates_confirmed_recovery(self):
+        outcome = self.run_scenario(runningRevision='9' * 40)
+        self.assertFalse(outcome['ok'])
+        self.assertIn('revision differs', outcome['error'])
+        self.assertEqual(self.ops(outcome).count('compose.update'), 1)
+        self.assertNotIn('AUTOPCR_CONFIRMED_IMAGE=', outcome['env'])
 
     def test_ghcr_release_keeps_harbor_recovery_point(self):
         image = 'ghcr.io/lumokato/autopcr@' + DIGEST

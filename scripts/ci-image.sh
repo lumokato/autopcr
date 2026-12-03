@@ -11,6 +11,11 @@ TAG=${SOURCE_COMMIT:0:12}
 # Digest receipt shared by the verification and deployment steps.
 CI_IMAGE_RECEIPT=${CI_IMAGE_RECEIPT:-ci-image-receipt.json}
 BUILDER=${BUILDX_BUILDER:-autopcr-ci}
+DEPLOY=${AUTOPCR_DEPLOY:-true}
+case "$DEPLOY" in
+  true|false) ;;
+  *) printf 'Invalid AUTOPCR_DEPLOY\n' >&2; exit 1 ;;
+esac
 check_window() {
   local hour
   # POSIX TZ uses the opposite sign: UTC-8 is Beijing (UTC+08:00).
@@ -100,5 +105,9 @@ if [[ "${GITHUB_REF:-}" = refs/heads/main ]]; then
   verify_main
   node scripts/ci-registry.mjs promote "$IMAGE:$TAG" "$CI_IMAGE_RECEIPT"
   verify_main
-  node scripts/ci-deploy.mjs deploy
+  if [[ "$DEPLOY" = true ]]; then
+    node scripts/ci-deploy.mjs deploy
+  else
+    printf 'Publication complete; deploy the receipt from the authorized management network\n'
+  fi
 fi
