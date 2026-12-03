@@ -120,7 +120,7 @@ async function persistEnv({ request, before, env }) {
 }
 
 // Success is only claimed for a container that actually runs the verified image config.
-async function verifyContainer({ trpc, expectedConfig, previousContainer, service }) {
+async function verifyContainer({ trpc, expectedConfig, expectedRevision, previousContainer, service }) {
   const containers = await trpc('docker.getContainersByAppNameMatch', { appName: APP_NAME, appType: 'docker-compose' });
   const running = (containers || []).find(c => c.name === service && c.state === 'running');
   requireThat(running, 'No running ' + service + ' container after deployment');
@@ -131,6 +131,9 @@ async function verifyContainer({ trpc, expectedConfig, previousContainer, servic
   requireThat(typeof inspect.Image === 'string' && inspect.Image.startsWith('sha256:'), 'Container image identity unavailable');
   if (expectedConfig) {
     requireThat(inspect.Image === expectedConfig, 'Running container image ' + inspect.Image + ' is not the verified image ' + expectedConfig);
+  }
+  if (expectedRevision) {
+    requireThat(inspect.Config?.Labels?.['org.opencontainers.image.revision'] === expectedRevision, 'Running container revision differs from the verified source');
   }
   return { containerId: running.containerId, image: inspect.Image, restartCount: inspect.RestartCount };
 }
@@ -227,6 +230,7 @@ export async function release({ env, receipt, request, rollback = false, now = D
   const container = await verifyContainer({
     trpc,
     expectedConfig: targetConfig,
+    expectedRevision: rollback ? undefined : receipt.source_sha,
     previousContainer,
     service: SERVICE,
   });

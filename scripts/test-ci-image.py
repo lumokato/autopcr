@@ -77,7 +77,7 @@ bash scripts/ci-image.sh
 
 class PublicationGates(unittest.TestCase):
     def probe(self, *, disk=52428800, first='08', later='08', prune=0,
-              ref='refs/heads/main', date_status=0, publish_status=0, promote_status=0, stale=0):
+              ref='refs/heads/main', date_status=0, publish_status=0, promote_status=0, stale=0, deploy='true'):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
             for name in ['date-count', 'df-count']:
@@ -89,7 +89,7 @@ class PublicationGates(unittest.TestCase):
                        PROMOTE_STATUS=str(promote_status), STALE_AFTER_PUBLISH=str(stale),
                        SOURCE_COMMIT='a' * 40, HARBOR_USERNAME='probe',
                        CI_IMAGE_RECEIPT=str(path / 'receipt.json'),
-                       HARBOR_PASSWORD='probe', GITHUB_REF=ref)
+                       HARBOR_PASSWORD='probe', GITHUB_REF=ref, AUTOPCR_DEPLOY=deploy)
             result = subprocess.run(['bash', '-c', WRAPPER], cwd=ROOT, env=env,
                                     text=True, capture_output=True)
             return result, (path / 'trace').read_text()
@@ -193,6 +193,19 @@ class PublicationGates(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertIn('node scripts/ci-registry.mjs publish', trace)
         self.assertNotIn('node scripts/ci-registry.mjs promote', trace)
+        self.assertNotIn('node scripts/ci-deploy.mjs deploy', trace)
+
+    def test_invalid_deployment_mode_stops_before_any_docker_work(self):
+        result, trace = self.probe(deploy='typo')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Invalid AUTOPCR_DEPLOY', result.stderr)
+        self.assertEqual(trace, '')
+
+    def test_publish_only_retains_receipt_without_contacting_dokploy(self):
+        result, trace = self.probe(deploy='false')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('node scripts/ci-deploy.mjs record', trace)
+        self.assertIn('node scripts/ci-registry.mjs promote', trace)
         self.assertNotIn('node scripts/ci-deploy.mjs deploy', trace)
 
     def test_upload_failures_prevent_deployment(self):

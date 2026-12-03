@@ -1,21 +1,36 @@
-name: Build and deploy
+name: Build AutoPCR image
 
+# Repository/link migration and ordinary pushes must not create builds.
+# Dispatch only after local checks and existing-artifact review require a new image.
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      build_new_image:
+        description: Local checks passed and no suitable existing image is available
+        type: boolean
+        required: true
+        default: false
+      source_sha:
+        description: Full SHA of the locally verified release on main
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 jobs:
   check:
-    name: Verify ARM64 build
+    name: Verify source before requested image
+    if: github.event_name == 'workflow_dispatch' && inputs.build_new_image && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - name: Verify the requested revision
+        env:
+          REQUESTED_SHA: ${{ inputs.source_sha }}
+        run: |
+          [[ "$REQUESTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$REQUESTED_SHA" = "$GITHUB_SHA"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -28,23 +43,10 @@ jobs:
           python3 scripts/test-ci-deploy.py -q
           python3 scripts/test-ci-image.py -q
           node --test scripts/test-ci-*.mjs scripts/test-github-migration.mjs
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Build and verify without registry or deployment credentials
-        run: |
-          docker buildx build --platform linux/arm64 --load \
-            --build-arg "SOURCE_COMMIT=$GITHUB_SHA" -t autopcr:check .
-          test "$(docker image inspect --format '{{.Architecture}}' autopcr:check)" = arm64
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' autopcr:check)" = "$GITHUB_SHA"
-          container=$(docker create autopcr:check)
-          trap 'docker rm "$container" >/dev/null' EXIT
-          docker cp "$container:/app/autopcr/db/assetmgr.py" "$RUNNER_TEMP/assetmgr.py"
-          cmp autopcr/db/assetmgr.py "$RUNNER_TEMP/assetmgr.py"
-          docker cp "$container:/app/autopcr/http_server/ClientApp/index.html" "$RUNNER_TEMP/index.html"
-          test -s "$RUNNER_TEMP/index.html"
 
   release:
-    name: Publish verified ARM64 image and deploy
-    if: github.repository == 'lumokato/autopcr' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AUTOPCR_RELEASE_ENABLED == 'true'
+    name: Publish verified ARM64 image
+    if: github.repository == 'lumokato/autopcr' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.build_new_image && vars.AUTOPCR_RELEASE_ENABLED == 'true'
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -57,20 +59,11 @@ jobs:
       packages: write
     env:
       CI_IMAGE_RECEIPT: ci-image-receipt.json
-      # dokploy.ops resolves to the tailnet address, which a GitHub-hosted runner cannot route.
-      # Dial the public UK03 address instead; Host and TLS SNI stay dokploy.ops.lumokato.com,
-      # the same pin the archived Forgejo workflow used for this job.
-      DOKPLOY_CONNECT_ADDRESS: 144.21.61.163
+      AUTOPCR_DEPLOY: 'false'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Preflight Dokploy and verify the source switch
-        env:
-          DOKPLOY_API_URL: ${{ secrets.DOKPLOY_API_URL }}
-          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
-          DOKPLOY_EXPECTED_GIT_URL: https://github.com/lumokato/autopcr.git
-        run: node scripts/ci-deploy.mjs preflight
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         id: buildx
         env:
@@ -79,7 +72,7 @@ jobs:
         run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
       - name: Verify current main before publication
         run: test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-      - name: Publish by digest and deploy
+      - name: Publish by digest
         env:
           SOURCE_COMMIT: ${{ github.sha }}
           HARBOR_REGISTRY: ghcr.io
@@ -88,9 +81,6 @@ jobs:
           IMAGE_REPOSITORY: ghcr.io/lumokato/autopcr
           BUILDX_BUILDER: ${{ steps.buildx.outputs.name }}
           BUILDX_CONFIG: ${{ runner.temp }}/buildx
-          DOKPLOY_API_URL: ${{ secrets.DOKPLOY_API_URL }}
-          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
-          DOKPLOY_EXPECTED_GIT_URL: https://github.com/lumokato/autopcr.git
         run: bash scripts/ci-image.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
