@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { run, publishWithRegctl, REGCTL_SHA256, REGCTL_URL, diagnostic, command, archiveConfig } from './ci-registry.mjs';
+import { run, publishWithRegctl, REGCTL_SHA256, REGCTL_URL, diagnostic, command, archiveConfig, runtimeConfigDifferences } from './ci-registry.mjs';
 
 const source = 'a'.repeat(40);
 const image = 'docker.at.lineskys.com:2678/multica/autopcr:' + source.slice(0, 12);
@@ -141,6 +141,48 @@ test('archive config digest is independent of containerd image ID and rejects wr
     else assert.equal(archiveConfig('fixture.tar', image, source, {}, fake), config);
   }
 });
+const moby28 = JSON.parse(fs.readFileSync(new URL('./fixtures/moby28-runtime-config.json', import.meta.url)));
+test('Moby 28 OCI to inspect roundtrip materializes defaults without changing runtime meaning', () => {
+  assert.notDeepEqual(moby28.archive, moby28.inspect);
+  assert.deepEqual(runtimeConfigDifferences(moby28.archive, moby28.inspect), []);
+  const bytes = JSON.stringify({ architecture: 'arm64', os: 'linux', config: moby28.archive, rootfs: { diff_ids: [] } });
+  const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+  const fake = (binary, args) => binary === 'docker'
+    ? JSON.stringify([{ Architecture: 'arm64', Os: 'linux', Config: moby28.inspect, RootFS: { Layers: [] } }])
+    : args.at(-1) === 'manifest.json'
+      ? JSON.stringify([{ Config: hash + '.json', RepoTags: [image], Layers: [] }]) : bytes;
+  assert.equal(archiveConfig('fixture.tar', image, source, {}, fake), 'sha256:' + hash);
+});
+test('runtime defaults do not hide actual user, command, environment or security changes', () => {
+  const mutations = { User: '1000', Cmd: ['wrong'], Entrypoint: ['/wrong'], Env: ['TOKEN=private'],
+    WorkingDir: '/wrong', ExposedPorts: { '1/tcp': {} }, Labels: { other: 'private' },
+    Volumes: { '/data': {} }, Healthcheck: { Test: ['NONE'] }, StopSignal: 'SIGKILL',
+    AttachStdout: true, Tty: true, OnBuild: ['RUN wrong'], Shell: ['/wrong'],
+    NetworkDisabled: true, StopTimeout: 99, ArgsEscaped: true, FutureRuntimeField: 'private' };
+  for (const [key, value] of Object.entries(mutations)) {
+    assert.deepEqual(runtimeConfigDifferences(moby28.archive, { ...moby28.inspect, [key]: value }), [key]);
+  }
+  // Ordered arrays and present-null/empty values remain distinct.
+  assert.deepEqual(runtimeConfigDifferences({ Cmd: ['a', 'b'] }, { Cmd: ['b', 'a'] }), ['Cmd']);
+  assert.deepEqual(runtimeConfigDifferences({}, { Cmd: [] }), ['Cmd']);
+  assert.deepEqual(runtimeConfigDifferences({}, { User: null }), ['User']);
+  assert.throws(() => runtimeConfigDifferences(null, {}), /Invalid runtime/);
+});
+test('mismatch diagnostics contain only allowlisted field names and no runtime values', () => {
+  const changed = JSON.parse(inspected);
+  changed[0].Config.Env = ['TOKEN=private-value'];
+  changed[0].Config['secret-key-value'] = 'private-value';
+  const fake = (binary, args) => binary === 'docker' ? JSON.stringify(changed)
+    : args.at(-1) === 'manifest.json'
+      ? JSON.stringify([{ Config: config.slice(7) + '.json', RepoTags: [image], Layers: [] }]) : configBytes;
+  assert.throws(() => archiveConfig('fixture.tar', image, source, {}, fake), error => {
+    assert.match(error.message, /Env/);
+    assert.match(error.message, /\(unknown\)/);
+    assert(!error.message.includes('private-value') && !error.message.includes('secret-key-value'));
+    return true;
+  });
+});
+
 test('real tar extraction hashes the saved config bytes before any import', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autopcr-archive-test-'));
   try {

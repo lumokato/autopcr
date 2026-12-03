@@ -1,0 +1,50 @@
+{
+  "source": "Moby v28.0.4 container.Config JSON roundtrip (Go); OCI fixture, no application image",
+  "archive": {
+    "Env": [
+      "PATH=/usr/local/bin:/usr/bin:/bin",
+      "TZ=Asia/Shanghai"
+    ],
+    "Cmd": [
+      "python3",
+      "_httpserver_test.py"
+    ],
+    "WorkingDir": "/app",
+    "ExposedPorts": {
+      "13200/tcp": {}
+    },
+    "Labels": {
+      "org.opencontainers.image.revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "inspect": {
+    "Hostname": "",
+    "Domainname": "",
+    "User": "",
+    "AttachStdin": false,
+    "AttachStdout": false,
+    "AttachStderr": false,
+    "ExposedPorts": {
+      "13200/tcp": {}
+    },
+    "Tty": false,
+    "OpenStdin": false,
+    "StdinOnce": false,
+    "Env": [
+      "PATH=/usr/local/bin:/usr/bin:/bin",
+      "TZ=Asia/Shanghai"
+    ],
+    "Cmd": [
+      "python3",
+      "_httpserver_test.py"
+    ],
+    "Image": "",
+    "Volumes": null,
+    "WorkingDir": "/app",
+    "Entrypoint": null,
+    "OnBuild": null,
+    "Labels": {
+      "org.opencontainers.image.revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  }
+}
