@@ -80,7 +80,7 @@ CONTAINER=
 clean_build_cache
 check_disk
 check_window
-docker push "$IMAGE:$TAG"
+node scripts/ci-registry.mjs publish "$IMAGE:$TAG"
 MANIFEST=$(mktemp)
 docker manifest inspect --insecure --verbose "$IMAGE:$TAG" > "$MANIFEST"
 # The published reference is derived from the verified digest, never from a tag.
@@ -93,7 +93,7 @@ rm -f "$MANIFEST"
 cat "$CI_IMAGE_RECEIPT"
 # Feature branches produce immutable candidates; only main advances latest.
 if [[ "${GITHUB_REF:-}" = refs/heads/main ]]; then
-  docker tag "$IMAGE:$TAG" "$IMAGE:latest"
-  docker push "$IMAGE:latest"
+  check_window
+  node scripts/ci-registry.mjs promote "$IMAGE:$TAG" "$CI_IMAGE_RECEIPT"
   node scripts/ci-deploy.mjs deploy
 fi

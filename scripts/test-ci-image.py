@@ -34,6 +34,8 @@ df() {
 sha256sum() { shasum -a 256 "$@"; }
 node() {
   printf 'node %s\n' "$*" >> "$PROBE_DIR/trace"
+  if [[ "$2" = publish && "$PUBLISH_STATUS" != 0 ]]; then return "$PUBLISH_STATUS"; fi
+  if [[ "$2" = promote && "$PROMOTE_STATUS" != 0 ]]; then return "$PROMOTE_STATUS"; fi
   case "$2" in
     record) printf '%s\n' '{"source_sha":"'"$SOURCE_COMMIT"'","image":"docker.at.lineskys.com:2678/multica/autopcr@sha256:'"$(printf 'b%.0s' {1..64})"'"}' | tee "$4" ;;
   esac
@@ -62,7 +64,7 @@ bash scripts/ci-image.sh
 
 class PublicationGates(unittest.TestCase):
     def probe(self, *, disk=52428800, first='08', later='08', prune=0,
-              ref='refs/heads/main', date_status=0):
+              ref='refs/heads/main', date_status=0, publish_status=0, promote_status=0):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
             for name in ['date-count', 'df-count']:
@@ -70,7 +72,8 @@ class PublicationGates(unittest.TestCase):
             (path / 'trace').touch()
             env = dict(os.environ, PROBE_DIR=folder, AFTER_DISK=str(disk),
                        FIRST_HOUR=first, LATER_HOUR=later, PRUNE_STATUS=str(prune),
-                       DATE_STATUS=str(date_status),
+                       DATE_STATUS=str(date_status), PUBLISH_STATUS=str(publish_status),
+                       PROMOTE_STATUS=str(promote_status),
                        SOURCE_COMMIT='a' * 40, HARBOR_USERNAME='probe',
                        CI_IMAGE_RECEIPT=str(path / 'receipt.json'),
                        HARBOR_PASSWORD='probe', GITHUB_REF=ref)
@@ -83,13 +86,13 @@ class PublicationGates(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stderr)
         self.assertIn('docker buildx build', trace)
         self.assertLess(trace.index('docker buildx prune'), trace.index('df 40894464'))
-        self.assertNotIn('docker push', trace)
+        self.assertNotIn('node scripts/ci-registry.mjs publish', trace)
         self.assertNotIn('docker tag', trace)
 
     def test_cleanup_failure_prevents_publication(self):
         result, trace = self.probe(prune=4)
         self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn('docker push', trace)
+        self.assertNotIn('node scripts/ci-registry.mjs publish', trace)
 
     def test_window_boundaries(self):
         for clock, hour, allowed in [('06:59', '06', True), ('07:00', '07', False),
@@ -146,29 +149,40 @@ class PublicationGates(unittest.TestCase):
         result, trace = self.probe(first='06', later='07')
         self.assertEqual(result.returncode, 75)
         self.assertNotIn('docker buildx build', trace)
-        self.assertNotIn('docker push', trace)
+        self.assertNotIn('node scripts/ci-registry.mjs publish', trace)
 
     def test_main_publication_follows_capacity_gate(self):
         result, trace = self.probe()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLess(trace.index('docker rm'), trace.index('docker buildx prune'))
         self.assertLess(trace.index('docker buildx prune'), trace.rindex('df 52428800'))
-        self.assertLess(trace.rindex('df 52428800'), trace.index('docker push'))
-        self.assertEqual(trace.count('docker push'), 2)
-        self.assertIn(':latest', trace)
+        self.assertLess(trace.rindex('df 52428800'), trace.index('node scripts/ci-registry.mjs publish'))
+        self.assertEqual(trace.count('node scripts/ci-registry.mjs publish'), 1)
+        self.assertIn('node scripts/ci-registry.mjs promote', trace)
+        self.assertNotIn('docker push', trace)
+        self.assertNotIn('docker tag', trace)
 
     def test_deployment_follows_published_digest_only_on_main(self):
         result, trace = self.probe()
         self.assertEqual(result.returncode, 0, result.stderr)
         record = trace.index('node scripts/ci-deploy.mjs record')
         deploy = trace.index('node scripts/ci-deploy.mjs deploy')
-        self.assertLess(trace.index('docker push'), record)
+        self.assertLess(trace.index('node scripts/ci-registry.mjs publish'), record)
         self.assertLess(trace.index('docker manifest inspect'), record)
         self.assertLess(record, deploy)
         # latest may only move after the digest behind it is verified, and the
         # production deployment must wait until every push of this run finished.
-        self.assertLess(record, trace.rindex('docker push'))
-        self.assertLess(trace.rindex('docker push'), deploy)
+        self.assertLess(record, trace.index('node scripts/ci-registry.mjs promote'))
+        self.assertLess(trace.index('node scripts/ci-registry.mjs promote'), deploy)
+
+    def test_upload_failures_prevent_deployment(self):
+        for publish_status, promote_status in [(1, 0), (0, 1)]:
+            result, trace = self.probe(publish_status=publish_status, promote_status=promote_status)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn('node scripts/ci-deploy.mjs deploy', trace)
+            if publish_status:
+                self.assertNotIn('node scripts/ci-registry.mjs promote', trace)
+                self.assertNotIn('node scripts/ci-deploy.mjs record', trace)
 
     def test_feature_branch_never_requests_deployment(self):
         result, trace = self.probe(ref='refs/heads/feature')
@@ -184,8 +198,8 @@ class PublicationGates(unittest.TestCase):
     def test_feature_branch_publishes_only_candidate(self):
         result, trace = self.probe(ref='refs/heads/feature')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(trace.count('docker push'), 1)
-        self.assertNotIn(':latest', trace)
+        self.assertEqual(trace.count('node scripts/ci-registry.mjs publish'), 1)
+        self.assertNotIn('node scripts/ci-registry.mjs promote', trace)
 
 
 if __name__ == '__main__':
