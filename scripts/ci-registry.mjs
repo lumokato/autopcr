@@ -75,6 +75,25 @@ export async function run(mode, image, receiptFile, { env = process.env, exec = 
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
+// Moby 28 decodes OCI config into container.Config before serving inspect.
+// Its non-omitempty fields materialize Go zero values absent from OCI JSON.
+// Normalize only those documented fields; all other keys and nonzero values
+// remain strict, including unknown future runtime settings.
+const INSPECT_DEFAULTS = Object.freeze({
+  Hostname: '', Domainname: '', User: '', AttachStdin: false,
+  AttachStdout: false, AttachStderr: false, Tty: false, OpenStdin: false,
+  StdinOnce: false, Env: null, Cmd: null, Image: '', Volumes: null,
+  WorkingDir: '', Entrypoint: null, OnBuild: null, Labels: null,
+});
+export function runtimeConfigDifferences(archived, inspected) {
+  assert(archived && inspected && typeof archived === 'object' && typeof inspected === 'object'
+    && !Array.isArray(archived) && !Array.isArray(inspected), 'Invalid runtime configuration');
+  const left = { ...INSPECT_DEFAULTS, ...archived };
+  const right = { ...INSPECT_DEFAULTS, ...inspected };
+  return [...new Set([...Object.keys(left), ...Object.keys(right)])]
+    .filter(key => !isDeepStrictEqual(left[key], right[key])).sort();
+}
+
 export function archiveConfig(archive, image, source, env, exec = command) {
   const inspected = JSON.parse(exec('docker', ['image', 'inspect', image], env));
   assert(inspected.length === 1, 'Expected one inspected image');
@@ -90,7 +109,12 @@ export function archiveConfig(archive, image, source, env, exec = command) {
   assert(config.architecture === 'arm64' && config.os === 'linux' && local.Architecture === 'arm64' && local.Os === 'linux', 'Archive platform mismatch');
   assert(config.config?.Labels?.['org.opencontainers.image.revision'] === source && local.Config?.Labels?.['org.opencontainers.image.revision'] === source, 'Archive revision mismatch');
   assert(JSON.stringify(config.rootfs?.diff_ids) === JSON.stringify(local.RootFS?.Layers) && Array.isArray(config.rootfs?.diff_ids) && config.rootfs.diff_ids.length === entry.Layers?.length, 'Archive layer identity mismatch');
-  assert(isDeepStrictEqual(config.config, local.Config), 'Archive runtime configuration mismatch');
+  const differences = runtimeConfigDifferences(config.config, local.Config);
+  const knownFields = new Set([...Object.keys(INSPECT_DEFAULTS), 'ExposedPorts', 'Healthcheck',
+    'ArgsEscaped', 'NetworkDisabled', 'MacAddress', 'StopSignal', 'StopTimeout', 'Shell']);
+  // Never include arbitrary keys or values: they could carry credentials.
+  const safeFields = [...new Set(differences.map(key => knownFields.has(key) ? key : '(unknown)'))];
+  assert(!differences.length, 'Archive runtime configuration mismatch: ' + safeFields.join(', '));
   return digest;
 }
 
