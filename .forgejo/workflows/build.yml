@@ -1,7 +1,6 @@
 name: Build AutoPCR
+# Archived transport: GitHub Actions owns publication after LAB-209.
 on:
-  push:
-    branches: ['**']
   workflow_dispatch:
 concurrency:
   group: autopcr-image
@@ -40,9 +39,9 @@ jobs:
           DOKPLOY_API_URL: ${{ secrets.DOKPLOY_API_URL }}
           DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
         run: node scripts/ci-deploy.mjs preflight
-      - name: Build and verify arm64, publish to Harbor, deploy main
-        # Feature pushes and manual dispatch only probe; main push publishes.
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Archived Harbor release (disabled)
+        # Keep the previous pipeline reproducible without a second writer.
+        if: ${{ false }}
         env:
           SOURCE_COMMIT: ${{ github.sha }}
           GITHUB_REF: ${{ github.ref }}

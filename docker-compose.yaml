@@ -3,7 +3,7 @@ services:
     # CI writes the verified immutable digest into AUTOPCR_IMAGE before deploying;
     # the fallback keeps a plain compose up reproducible if that variable is absent.
     image: ${AUTOPCR_IMAGE:-docker.at.lineskys.com:2678/multica/autopcr@sha256:002ab1c19cf1dfa04457ed04541cd560f11ec346a9c3364a2ea314fca2286927}
-    # GitHub/GHCR 已随账号停用不可拉取；依赖本地缓存镜像，避免每次重建在 pull 阶段失败。
+    # CI supplies an immutable verified digest; retain local images for recovery.
     pull_policy: if_not_present
     container_name: autopcr
     restart: unless-stopped

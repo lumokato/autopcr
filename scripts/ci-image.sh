@@ -6,11 +6,11 @@ set -euo pipefail
 [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
 test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
 REGISTRY=${HARBOR_REGISTRY:-docker.at.lineskys.com:2678}
-IMAGE=$REGISTRY/multica/autopcr
+IMAGE=${IMAGE_REPOSITORY:-$REGISTRY/multica/autopcr}
 TAG=${SOURCE_COMMIT:0:12}
 # Digest receipt shared by the verification and deployment steps.
 CI_IMAGE_RECEIPT=${CI_IMAGE_RECEIPT:-ci-image-receipt.json}
-BUILDER=autopcr-ci
+BUILDER=${BUILDX_BUILDER:-autopcr-ci}
 check_window() {
   local hour
   # POSIX TZ uses the opposite sign: UTC-8 is Beijing (UTC+08:00).
@@ -28,7 +28,7 @@ check_window() {
 check_window
 export DOCKER_CONFIG
 # Keep builder metadata in the runner's existing persistent mount.
-export BUILDX_CONFIG=/root/.docker/buildx
+export BUILDX_CONFIG=${BUILDX_CONFIG:-/root/.docker/buildx}
 DOCKER_CONFIG=$(mktemp -d)
 CONTAINER=
 CACHE_CLEANED=false
@@ -80,6 +80,10 @@ CONTAINER=
 clean_build_cache
 check_disk
 check_window
+verify_main() {
+  test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_COMMIT"
+}
+if [[ "${GITHUB_REF:-}" = refs/heads/main ]]; then verify_main; fi
 node scripts/ci-registry.mjs publish "$IMAGE:$TAG"
 MANIFEST=$(mktemp)
 docker manifest inspect --insecure --verbose "$IMAGE:$TAG" > "$MANIFEST"
@@ -87,12 +91,14 @@ docker manifest inspect --insecure --verbose "$IMAGE:$TAG" > "$MANIFEST"
 cat "$MANIFEST"
 VERIFIED_CONFIG=$(< "$DOCKER_CONFIG/autopcr-verified-config")
 node scripts/ci-deploy.mjs record "$MANIFEST" "$CI_IMAGE_RECEIPT" \
-  "$SOURCE_COMMIT" "$VERIFIED_CONFIG" "$ACTUAL"
+  "$SOURCE_COMMIT" "$VERIFIED_CONFIG" "$ACTUAL" "$IMAGE"
 rm -f "$MANIFEST"
 cat "$CI_IMAGE_RECEIPT"
 # Feature branches produce immutable candidates; only main advances latest.
 if [[ "${GITHUB_REF:-}" = refs/heads/main ]]; then
   check_window
+  verify_main
   node scripts/ci-registry.mjs promote "$IMAGE:$TAG" "$CI_IMAGE_RECEIPT"
+  verify_main
   node scripts/ci-deploy.mjs deploy
 fi

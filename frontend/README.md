@@ -2,7 +2,7 @@
 
 生产镜像不再下载滞后的 AutoPCR_Web Release，而是在 Docker 构建阶段使用固定源码提交并应用本目录的覆盖文件。
 
-- 上游源码：`Lanly109/AutoPCR_Web`，固定源码已完整收录到 `frontend/upstream/`（含 LICENSE），CI 随 Forgejo checkout 取得，不再连接 GitHub。
+- 上游源码：`Lanly109/AutoPCR_Web`，固定源码已完整收录到 `frontend/upstream/`（含 LICENSE），CI 随本仓 GitHub checkout 取得，无需另行下载上游源码。
 - 原始 codeload 源包 SHA256：`e75d15db0ab5ebd72b29df462ea51e36460766cfca3a53122aa4e05f2d747e55`（2026-11-13 获取，未上传压缩包）。
 - 固定提交：`66b69f8d563185a28b836d77fc426463da1affc8`（对应 1.9.0 tag）
 - 包管理器：`pnpm 11.9.0`
