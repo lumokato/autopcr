@@ -12,7 +12,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 WRAPPER = r'''
-git() { printf '%s\n' "$SOURCE_COMMIT"; }
+git() {
+  if [[ "$1" == ls-remote && "$STALE_AFTER_PUBLISH" == 1 && -f "$DOCKER_CONFIG/autopcr-verified-config" ]]; then
+    printf '%s\n' "$(printf '0%.0s' {1..40})"
+  else
+    printf '%s\n' "$SOURCE_COMMIT"
+  fi
+}
 date() {
   test "$TZ" = UTC-8 || return 90
   if [[ "$DATE_STATUS" != 0 ]]; then return "$DATE_STATUS"; fi
@@ -71,7 +77,7 @@ bash scripts/ci-image.sh
 
 class PublicationGates(unittest.TestCase):
     def probe(self, *, disk=52428800, first='08', later='08', prune=0,
-              ref='refs/heads/main', date_status=0, publish_status=0, promote_status=0):
+              ref='refs/heads/main', date_status=0, publish_status=0, promote_status=0, stale=0):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
             for name in ['date-count', 'df-count']:
@@ -80,7 +86,7 @@ class PublicationGates(unittest.TestCase):
             env = dict(os.environ, PROBE_DIR=folder, AFTER_DISK=str(disk),
                        FIRST_HOUR=first, LATER_HOUR=later, PRUNE_STATUS=str(prune),
                        DATE_STATUS=str(date_status), PUBLISH_STATUS=str(publish_status),
-                       PROMOTE_STATUS=str(promote_status),
+                       PROMOTE_STATUS=str(promote_status), STALE_AFTER_PUBLISH=str(stale),
                        SOURCE_COMMIT='a' * 40, HARBOR_USERNAME='probe',
                        CI_IMAGE_RECEIPT=str(path / 'receipt.json'),
                        HARBOR_PASSWORD='probe', GITHUB_REF=ref)
@@ -181,6 +187,13 @@ class PublicationGates(unittest.TestCase):
         # production deployment must wait until every push of this run finished.
         self.assertLess(record, trace.index('node scripts/ci-registry.mjs promote'))
         self.assertLess(trace.index('node scripts/ci-registry.mjs promote'), deploy)
+
+    def test_new_main_after_upload_never_promotes_or_deploys_old_candidate(self):
+        result, trace = self.probe(stale=1)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn('node scripts/ci-registry.mjs publish', trace)
+        self.assertNotIn('node scripts/ci-registry.mjs promote', trace)
+        self.assertNotIn('node scripts/ci-deploy.mjs deploy', trace)
 
     def test_upload_failures_prevent_deployment(self):
         for publish_status, promote_status in [(1, 0), (0, 1)]:

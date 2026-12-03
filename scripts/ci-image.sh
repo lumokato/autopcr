@@ -80,9 +80,10 @@ CONTAINER=
 clean_build_cache
 check_disk
 check_window
-if [[ "${GITHUB_REF:-}" = refs/heads/main ]]; then
+verify_main() {
   test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$SOURCE_COMMIT"
-fi
+}
+if [[ "${GITHUB_REF:-}" = refs/heads/main ]]; then verify_main; fi
 node scripts/ci-registry.mjs publish "$IMAGE:$TAG"
 MANIFEST=$(mktemp)
 docker manifest inspect --insecure --verbose "$IMAGE:$TAG" > "$MANIFEST"
@@ -96,6 +97,8 @@ cat "$CI_IMAGE_RECEIPT"
 # Feature branches produce immutable candidates; only main advances latest.
 if [[ "${GITHUB_REF:-}" = refs/heads/main ]]; then
   check_window
+  verify_main
   node scripts/ci-registry.mjs promote "$IMAGE:$TAG" "$CI_IMAGE_RECEIPT"
+  verify_main
   node scripts/ci-deploy.mjs deploy
 fi
