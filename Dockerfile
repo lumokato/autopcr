@@ -1,6 +1,6 @@
 # Native build stages produce assets and target wheels without executing ARM code.
 ARG AUTOPCR_WEB_COMMIT=66b69f8d563185a28b836d77fc426463da1affc8
-FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS frontend-builder
+FROM --platform=$BUILDPLATFORM docker.m.daocloud.io/library/node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS frontend-builder
 ARG AUTOPCR_WEB_COMMIT
 RUN npm install --global pnpm@11.9.0
 WORKDIR /web
@@ -10,7 +10,7 @@ RUN pnpm install --frozen-lockfile
 COPY frontend/overrides/src/ ./src/
 RUN pnpm run build
 
-FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370 AS builder
+FROM --platform=$BUILDPLATFORM docker.m.daocloud.io/library/python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370 AS builder
 ARG TARGETARCH
 RUN test "$TARGETARCH" = arm64
 COPY requirements.txt /requirements.txt
@@ -35,7 +35,7 @@ RUN printf 'source-%s+autopcr-overlay\n' "$AUTOPCR_WEB_COMMIT" \
       > autopcr/http_server/client_version && rm -rf frontend
 
 # No RUN instructions below: Tianjin's unprivileged LXC has no binfmt support.
-FROM mirror.gcr.io/library/python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370
+FROM docker.m.daocloud.io/library/python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370
 ARG AUTOPCR_WEB_COMMIT
 ARG SOURCE_COMMIT
 ENV PYTHONIOENCODING=utf-8 TZ=Asia/Shanghai
