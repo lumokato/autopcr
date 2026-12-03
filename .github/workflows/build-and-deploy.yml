@@ -1,18 +1,23 @@
 name: Build and deploy
 
+# Repository/link migration and ordinary pushes must not create builds.
+# Dispatch only after local checks and existing-artifact review require a new image.
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      build_new_image:
+        description: Local checks passed and no suitable existing image is available
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   check:
-    name: Verify ARM64 build
+    name: Verify source before requested image
+    if: github.event_name == 'workflow_dispatch' && inputs.build_new_image && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -28,23 +33,10 @@ jobs:
           python3 scripts/test-ci-deploy.py -q
           python3 scripts/test-ci-image.py -q
           node --test scripts/test-ci-*.mjs scripts/test-github-migration.mjs
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Build and verify without registry or deployment credentials
-        run: |
-          docker buildx build --platform linux/arm64 --load \
-            --build-arg "SOURCE_COMMIT=$GITHUB_SHA" -t autopcr:check .
-          test "$(docker image inspect --format '{{.Architecture}}' autopcr:check)" = arm64
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' autopcr:check)" = "$GITHUB_SHA"
-          container=$(docker create autopcr:check)
-          trap 'docker rm "$container" >/dev/null' EXIT
-          docker cp "$container:/app/autopcr/db/assetmgr.py" "$RUNNER_TEMP/assetmgr.py"
-          cmp autopcr/db/assetmgr.py "$RUNNER_TEMP/assetmgr.py"
-          docker cp "$container:/app/autopcr/http_server/ClientApp/index.html" "$RUNNER_TEMP/index.html"
-          test -s "$RUNNER_TEMP/index.html"
 
   release:
     name: Publish verified ARM64 image and deploy
-    if: github.repository == 'lumokato/autopcr' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AUTOPCR_RELEASE_ENABLED == 'true'
+    if: github.repository == 'lumokato/autopcr' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.build_new_image && vars.AUTOPCR_RELEASE_ENABLED == 'true'
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -57,6 +49,7 @@ jobs:
       packages: write
     env:
       CI_IMAGE_RECEIPT: ci-image-receipt.json
+      DOKPLOY_CONNECT_ADDRESS: 144.21.61.163
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

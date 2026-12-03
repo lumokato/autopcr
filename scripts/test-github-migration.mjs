@@ -26,10 +26,15 @@ test('publication rejects foreign namespaces before executing any command', asyn
 test('GitHub owns release; pull requests carry no production credentials', () => {
   const workflow = fs.readFileSync(new URL('../.github/workflows/build-and-deploy.yml', import.meta.url), 'utf8');
   const [check, release] = workflow.split('  release:');
-  assert(check.includes('pull_request:'));
+  assert(!/^  (pull_request|push):/m.test(workflow));
+  assert(check.includes('workflow_dispatch:'));
+  assert(check.includes('default: false'));
+  assert(check.includes('inputs.build_new_image'));
+  assert(!check.includes('docker buildx build'));
+  assert(release.includes('bash scripts/ci-image.sh'));
   assert(!check.includes('secrets.'));
   assert(release.includes("vars.AUTOPCR_RELEASE_ENABLED == 'true'"));
-  assert(release.includes("github.event_name != 'pull_request'"));
+  assert(release.includes("github.event_name == 'workflow_dispatch' && inputs.build_new_image"));
   assert(release.includes('cancel-in-progress: false'));
   assert(release.includes('IMAGE_REPOSITORY: ghcr.io/lumokato/autopcr'));
   assert(release.includes('DOKPLOY_EXPECTED_GIT_URL: https://github.com/lumokato/autopcr.git'));
