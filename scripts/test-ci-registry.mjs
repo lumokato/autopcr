@@ -5,11 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { run, publishWithRegctl, REGCTL_SHA256, REGCTL_URL, diagnostic, command } from './ci-registry.mjs';
+import { run, publishWithRegctl, REGCTL_SHA256, REGCTL_URL, diagnostic, command, archiveConfig } from './ci-registry.mjs';
 
 const source = 'a'.repeat(40);
 const image = 'docker.at.lineskys.com:2678/multica/autopcr:' + source.slice(0, 12);
-const config = 'sha256:' + 'b'.repeat(64);
+const configuration = { Labels: { 'org.opencontainers.image.revision': source }, Cmd: ['python3', 'server.py'] };
+const configBytes = JSON.stringify({ architecture: 'arm64', os: 'linux', config: configuration, rootfs: { diff_ids: [] } });
+const config = 'sha256:' + crypto.createHash('sha256').update(configBytes).digest('hex');
+const inspected = JSON.stringify([{ Id: 'sha256:' + 'f'.repeat(64), Architecture: 'arm64', Os: 'linux', Config: configuration, RootFS: { Layers: [] } }]);
 const manifest = JSON.stringify({ schemaVersion: 2, config: { digest: config }, layers: [] });
 const digest = 'sha256:' + crypto.createHash('sha256').update(manifest).digest('hex');
 const immutable = image.split(':').slice(0, -1).join(':') + '@' + digest;
@@ -18,9 +21,10 @@ function fixture(options, check) {
   const calls = [];
   const receipt = path.join(directory, 'receipt.json');
   fs.writeFileSync(receipt, JSON.stringify({ source_sha: source, image: immutable, image_config: config, ...options.receipt }));
-  const context = { directory, binary: '/verified/regctl', childEnv: { SOURCE_COMMIT: source }, exec: (binary, args) => {
+  const context = { directory, binary: '/verified/regctl', childEnv: { SOURCE_COMMIT: source, DOCKER_CONFIG: directory }, exec: (binary, args) => {
     calls.push([binary, ...args]);
-    if (args[0] === 'image' && args[1] === 'inspect') return config;
+    if (args[0] === 'image' && args[1] === 'inspect') return inspected;
+    if (binary === 'tar') return args.at(-1) === 'manifest.json' ? JSON.stringify([{ Config: config.slice(7) + '.json', RepoTags: [image], Layers: [] }]) : configBytes;
     if (args[0] === 'manifest') return options.badConfig ? manifest.replace(config, 'sha256:' + 'c'.repeat(64)) : manifest;
     if (options.failImport && args[1] === 'import') throw new Error('import failed');
     if (options.failCopy && args[1] === 'copy') throw new Error('copy failed');
@@ -32,7 +36,7 @@ function fixture(options, check) {
 test('publish saves inspected local image, imports once and rereads config identity', () => {
   fixture({}, ({ calls, receipt, context }) => {
     assert.equal(publishWithRegctl('publish', image, receipt, context), digest);
-    assert.deepEqual(calls.map(c => c.slice(1, 3)), [['image', 'inspect'], ['save', image], ['image', 'import'], ['manifest', 'get']]);
+    assert.deepEqual(calls.map(c => c.slice(1, 3)), [['save', image], ['image', 'inspect'], ['-xOf', path.join(context.directory, 'image.tar')], ['-xOf', path.join(context.directory, 'image.tar')], ['image', 'import'], ['manifest', 'get']]);
     assert(!calls.some(c => c.includes('push') || c.includes('latest')));
   });
 });
@@ -118,4 +122,32 @@ test('real failed child retains safe status and exit classification while droppi
     return true;
   });
   assert.equal(command(process.execPath, ['-e', 'process.stdout.write("manifest")'], process.env), 'manifest');
+});
+test('archive config digest is independent of containerd image ID and rejects wrong archive content', () => {
+  for (const fault of ['', 'revision', 'platform', 'layers', 'runtime', 'digest', 'tag']) {
+    const metadata = JSON.parse(configBytes);
+    if (fault === 'revision') metadata.config.Labels['org.opencontainers.image.revision'] = '0'.repeat(40);
+    if (fault === 'platform') metadata.architecture = 'amd64';
+    if (fault === 'layers') metadata.rootfs.diff_ids = ['sha256:' + '0'.repeat(64)];
+    if (fault === 'runtime') metadata.config.Cmd = ['wrong'];
+    const bytes = JSON.stringify(metadata);
+    const hash = crypto.createHash('sha256').update(bytes).digest('hex');
+    const fake = (name, args) => {
+      if (name === 'docker') return inspected;
+      if (args.at(-1) === 'manifest.json') return JSON.stringify([{ Config: 'blobs/sha256/' + (fault === 'digest' ? '0'.repeat(64) : hash), RepoTags: [fault === 'tag' ? 'other' : image], Layers: [] }]);
+      return bytes;
+    };
+    if (fault) assert.throws(() => archiveConfig('fixture.tar', image, source, {}, fake), undefined, fault);
+    else assert.equal(archiveConfig('fixture.tar', image, source, {}, fake), config);
+  }
+});
+test('real tar extraction hashes the saved config bytes before any import', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autopcr-archive-test-'));
+  try {
+    fs.writeFileSync(path.join(dir, config.slice(7) + '.json'), configBytes);
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify([{ Config: config.slice(7) + '.json', RepoTags: [image], Layers: [] }]));
+    const archive = path.join(dir, 'image.tar');
+    assert.equal(spawnSync('tar', ['-cf', archive, '-C', dir, 'manifest.json', config.slice(7) + '.json']).status, 0);
+    assert.equal(archiveConfig(archive, image, source, process.env, (binary, args, env) => binary === 'docker' ? inspected : command(binary, args, env)), config);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 export const REGCTL_SHA256 = '4da11cfe7009661a498ffafc11f510049864ffb4eb44961743618b3975db3c55';
 export const REGCTL_URL = 'https://github.com/regclient/regclient/releases/download/v0.9.2/regctl-linux-amd64';
@@ -73,6 +74,25 @@ export async function run(mode, image, receiptFile, { env = process.env, exec = 
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 }
 
+export function archiveConfig(archive, image, source, env, exec = command) {
+  const inspected = JSON.parse(exec('docker', ['image', 'inspect', image], env));
+  assert(inspected.length === 1, 'Expected one inspected image');
+  const local = inspected[0];
+  const entries = JSON.parse(exec('tar', ['-xOf', archive, 'manifest.json'], env));
+  assert(entries.length === 1 && entries[0].RepoTags?.includes(image), 'Saved archive image mismatch');
+  const entry = entries[0];
+  assert(typeof entry.Config === 'string' && /^(?:[a-f0-9]+\.json|blobs\/sha256\/[a-f0-9]{64})$/.test(entry.Config), 'Unsafe archive config path');
+  const bytes = exec('tar', ['-xOf', archive, entry.Config], env);
+  const config = JSON.parse(bytes);
+  const digest = sha(Buffer.from(bytes));
+  assert(entry.Config.replace(/^blobs\/sha256\//, '').replace(/\.json$/, '') === digest.slice(7), 'Archive config content digest mismatch');
+  assert(config.architecture === 'arm64' && config.os === 'linux' && local.Architecture === 'arm64' && local.Os === 'linux', 'Archive platform mismatch');
+  assert(config.config?.Labels?.['org.opencontainers.image.revision'] === source && local.Config?.Labels?.['org.opencontainers.image.revision'] === source, 'Archive revision mismatch');
+  assert(JSON.stringify(config.rootfs?.diff_ids) === JSON.stringify(local.RootFS?.Layers) && Array.isArray(config.rootfs?.diff_ids) && config.rootfs.diff_ids.length === entry.Layers?.length, 'Archive layer identity mismatch');
+  assert(isDeepStrictEqual(config.config, local.Config), 'Archive runtime configuration mismatch');
+  return digest;
+}
+
 export function publishWithRegctl(mode, image, receiptFile, { directory, childEnv, binary, exec = command }) {
   const repository = image.slice(0, image.lastIndexOf(':'));
   const manifest = ref => {
@@ -82,13 +102,13 @@ export function publishWithRegctl(mode, image, receiptFile, { directory, childEn
     return { value, digest: sha(Buffer.from(raw)) };
   };
   if (mode === 'publish') {
-    const config = exec('docker', ['image', 'inspect', '--format', '{{.Id}}', image], childEnv).trim();
-    assert(/^sha256:[0-9a-f]{64}$/.test(config), 'Invalid inspected image config');
     const archive = path.join(directory, 'image.tar');
     exec('docker', ['save', image, '--output', archive], childEnv);
+    const config = archiveConfig(archive, image, childEnv.SOURCE_COMMIT, childEnv, exec);
     exec(binary, ['image', 'import', image, archive], childEnv);
     const published = manifest(image);
     assert(published.value.config.digest === config, 'Published config differs from verified local image');
+    fs.writeFileSync(path.join(childEnv.DOCKER_CONFIG, 'autopcr-verified-config'), config + '\n');
     return published.digest;
   }
   const receipt = JSON.parse(fs.readFileSync(receiptFile));

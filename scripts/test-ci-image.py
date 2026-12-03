@@ -37,6 +37,7 @@ node() {
   if [[ "$2" = publish && "$PUBLISH_STATUS" != 0 ]]; then return "$PUBLISH_STATUS"; fi
   if [[ "$2" = promote && "$PROMOTE_STATUS" != 0 ]]; then return "$PROMOTE_STATUS"; fi
   case "$2" in
+    publish) printf 'sha256:%s\n' "$(printf 'f%.0s' {1..64})" > "$DOCKER_CONFIG/autopcr-verified-config" ;;
     record) printf '%s\n' '{"source_sha":"'"$SOURCE_COMMIT"'","image":"docker.at.lineskys.com:2678/multica/autopcr@sha256:'"$(printf 'b%.0s' {1..64})"'"}' | tee "$4" ;;
   esac
   return 0

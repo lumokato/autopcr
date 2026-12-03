@@ -87,7 +87,7 @@ docker manifest inspect --insecure --verbose "$IMAGE:$TAG" > "$MANIFEST"
 cat "$MANIFEST"
 node scripts/ci-deploy.mjs record "$MANIFEST" "$CI_IMAGE_RECEIPT" \
   "$SOURCE_COMMIT" \
-  "$(docker image inspect --format '{{.Id}}' "$IMAGE:$TAG")" \
+  "$(< "$DOCKER_CONFIG/autopcr-verified-config")" \
   "$ACTUAL"
 rm -f "$MANIFEST"
 cat "$CI_IMAGE_RECEIPT"
