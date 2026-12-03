@@ -10,10 +10,40 @@ export const REGCTL_SHA256 = '4da11cfe7009661a498ffafc11f510049864ffb4eb44961743
 export const REGCTL_URL = 'https://github.com/regclient/regclient/releases/download/v0.9.2/regctl-linux-amd64';
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
 const sha = bytes => 'sha256:' + crypto.createHash('sha256').update(bytes).digest('hex');
-function command(name, args, env) {
+// Emit an allowlisted diagnostic, never arbitrary stderr: regctl errors may
+// contain Basic/Bearer credentials, signed upload URLs, or response bodies.
+export function diagnostic(result) {
+  const text = String(result.stderr || '');
+  const statuses = [...new Set([...text.matchAll(/(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?:\s+code)?[=:\s]+|response[=:\s]+)([45]\d\d)\b/gi)].map(m => m[1]))];
+  const reasons = [
+    ['timeout', /timed?\s*out|timeout|deadline exceeded/i],
+    ['connection-reset', /connection reset|ECONNRESET/i],
+    ['connection-refused', /connection refused|ECONNREFUSED/i],
+    ['dns', /no such host|ENOTFOUND|name resolution/i],
+    ['tls', /x509:|TLS handshake|certificate verify/i],
+    ['unauthorized', /unauthorized|authentication required/i],
+    ['denied', /denied|forbidden/i],
+    ['unexpected-eof', /unexpected EOF/i],
+    ['disk-full', /no space left on device|ENOSPC/i],
+  ].filter(([, pattern]) => pattern.test(text)).map(([label]) => label);
+  const code = ['ETIMEDOUT', 'ENOBUFS', 'ENOENT', 'EACCES'].includes(result.error?.code) ? result.error.code : 'none';
+  const signal = ['SIGTERM', 'SIGKILL', 'SIGABRT'].includes(result.signal) ? result.signal : 'none';
+  return `exit=${Number.isInteger(result.status) ? result.status : 'none'} signal=${signal} spawn_error=${code} http=${statuses.join(',') || 'unknown'} reason=${reasons.join(',') || 'unclassified'}`;
+}
+
+export function command(name, args, env) {
+  const operation = ['registry', 'image', 'manifest'].includes(args[0])
+    ? args.slice(0, 2).filter(x => /^[a-z-]+$/.test(x)).join(' ')
+    : ['save', 'curl', 'bash'].includes(args[0]) ? args[0] : 'command';
+  const label = path.basename(name) + ' ' + operation;
+  const started = Date.now();
+  console.error('publication start: ' + label);
   const result = spawnSync(name, args, { env, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
-  // Error output may contain registry credentials/URLs. Emit only fixed commands.
-  assert(result.status === 0, path.basename(name) + ' failed');
+  const elapsed = Math.round((Date.now() - started) / 1000);
+  if (result.status !== 0 || result.error || result.signal) {
+    throw new Error(`${label} failed elapsed_seconds=${elapsed} ${diagnostic(result)}`);
+  }
+  console.error(`publication complete: ${label} elapsed_seconds=${elapsed}`);
   return result.stdout;
 }
 
