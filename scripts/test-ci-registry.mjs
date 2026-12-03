@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { run, publishWithRegctl, REGCTL_SHA256, REGCTL_URL } from './ci-registry.mjs';
 
 const source = 'a'.repeat(40);
@@ -70,5 +71,24 @@ test('tool pin matches PCRDB v0.9.2; wrong downloaded bytes are refused', async 
       if (binary === 'curl') { fs.writeFileSync(args.at(-1), 'wrong binary'); return ''; }
       throw new Error('must not execute unverified bytes');
     } }), /checksum/);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+test('workflow selects the cached regctl job image and verifies its pin before checkout/build', () => {
+  const workflow = fs.readFileSync(new URL('../.forgejo/workflows/build.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /container:\n      image: multica-ci:inf339-regctl/);
+  const preflight = workflow.split('      - name: Verify preinstalled publication tool before building\n        run: |\n')[1].split('      - name: Checkout pushed commit')[0];
+  assert(preflight.includes(REGCTL_SHA256));
+  assert(!preflight.includes('curl'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'autopcr-preflight-'));
+  try {
+    // Execute the exact workflow shell with deterministic sha256sum/function probes.
+    for (const scenario of ['good', 'wrong-pin', 'missing']) {
+      const wrapper = `regctl() { :; }
+sha256sum() { read -r pin filename; test \"$pin\" = ${REGCTL_SHA256}; test \"$filename\" = regctl; test ${scenario} = good; }
+`;
+      const script = scenario === 'missing' ? 'unset -f regctl 2>/dev/null || true\n' + preflight : wrapper + preflight;
+      const result = spawnSync('/bin/bash', ['-c', script], { encoding: 'utf8', env: { PATH: directory } });
+      assert.equal(result.status === 0, scenario === 'good', result.stderr);
+    }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
 });

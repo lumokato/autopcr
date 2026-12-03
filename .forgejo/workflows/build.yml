@@ -8,8 +8,17 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # CT101 already caches this PCRDB-tested job image with pinned regctl.
+    # Select it explicitly instead of relying on the runner's older default.
+    container:
+      image: multica-ci:inf339-regctl
     timeout-minutes: 60
     steps:
+      - name: Verify preinstalled publication tool before building
+        run: |
+          set -euo pipefail
+          REGCTL=$(command -v regctl)
+          printf '%s  %s\n' 4da11cfe7009661a498ffafc11f510049864ffb4eb44961743618b3975db3c55 "$REGCTL" | sha256sum -c -
       - name: Checkout pushed commit
         env:
           JOB_TOKEN: ${{ forgejo.token }}
