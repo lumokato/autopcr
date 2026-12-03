@@ -12,7 +12,14 @@ TAG=${SOURCE_COMMIT:0:12}
 CI_IMAGE_RECEIPT=${CI_IMAGE_RECEIPT:-ci-image-receipt.json}
 BUILDER=autopcr-ci
 check_window() {
-  if [[ "$(TZ=Asia/Shanghai date +%H)" = 07 ]]; then
+  local hour
+  # POSIX TZ uses the opposite sign: UTC-8 is Beijing (UTC+08:00).
+  # Unlike Asia/Shanghai, this works in runner images without tzdata.
+  if ! hour=$(TZ=UTC-8 date +%H) || [[ ! "$hour" =~ ^([01][0-9]|2[0-3])$ ]]; then
+    printf 'AutoPCR update window: unable to determine Beijing hour; refusing work\n' >&2
+    exit 75
+  fi
+  if [[ "$hour" = 07 ]]; then
     printf 'AutoPCR update window: retry after 08:00 Asia/Shanghai\n' >&2
     exit 75
   fi
@@ -39,7 +46,7 @@ trap cleanup EXIT
 # One AutoPCR build at a time; max-parallelism also serializes build stages.
 if ! docker buildx inspect "$BUILDER" >/dev/null 2>&1; then
   docker buildx create --name "$BUILDER" --driver docker-container \
-    --driver-opt image=mirror.gcr.io/moby/buildkit:buildx-stable-1 \
+    --driver-opt image=docker.m.daocloud.io/moby/buildkit:buildx-stable-1 \
     --driver-opt memory=6g,cpu-period=100000,cpu-quota=400000,network=host \
     --buildkitd-config .forgejo/buildkitd.toml >/dev/null
 fi
