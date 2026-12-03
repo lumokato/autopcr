@@ -57,6 +57,10 @@ jobs:
       packages: write
     env:
       CI_IMAGE_RECEIPT: ci-image-receipt.json
+      # dokploy.ops resolves to the tailnet address, which a GitHub-hosted runner cannot route.
+      # Dial the public UK03 address instead; Host and TLS SNI stay dokploy.ops.lumokato.com,
+      # the same pin the archived Forgejo workflow used for this job.
+      DOKPLOY_CONNECT_ADDRESS: 144.21.61.163
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
