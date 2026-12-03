@@ -23,12 +23,22 @@ const requireThat = (condition, message) => { if (!condition) throw new Error(me
 const digestOf = value => crypto.createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex').slice(0, 16);
 export const isImmutableImage = value => typeof value === 'string' && value.startsWith(REGISTRY) && /^[0-9a-f]{64}$/.test(value.slice(REGISTRY.length));
 
+// docker manifest inspect reports SchemaV2Manifest for Docker media types and
+// OCIManifest for OCI ones; both carry the same config descriptor.
+export function manifestConfigDigest(manifest) {
+  const digests = [manifest?.SchemaV2Manifest?.config?.digest, manifest?.OCIManifest?.config?.digest]
+    .filter(value => value !== undefined);
+  requireThat(digests.length > 0, 'Registry manifest carries no config descriptor');
+  requireThat(digests.every(value => value === digests[0]), 'Registry manifest config descriptors disagree');
+  return digests[0];
+}
+
 export function recordManifest(manifest, source, imageId, assetHash) {
   requireThat(/^[0-9a-f]{40}$/.test(source), 'Invalid source SHA');
   const descriptor = manifest.Descriptor;
   requireThat(descriptor?.platform?.architecture === 'arm64' && descriptor.platform.os === 'linux', 'Registry platform mismatch');
   requireThat(/^sha256:[0-9a-f]{64}$/.test(descriptor.digest || ''), 'Invalid registry digest');
-  requireThat(manifest.SchemaV2Manifest?.config?.digest === imageId, 'Registry config differs from the verified local image');
+  requireThat(manifestConfigDigest(manifest) === imageId, 'Registry config differs from the verified local image');
   requireThat(/^[0-9a-f]{64}$/.test(assetHash), 'Invalid asset fingerprint');
   return { source_sha: source, image: REGISTRY + descriptor.digest.slice(7), image_config: imageId, assetmgr_sha256: assetHash };
 }

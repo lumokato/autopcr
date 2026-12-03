@@ -9,6 +9,7 @@ SOURCE = 'a' * 40
 DIGEST = 'sha256:' + 'b' * 64
 IMAGE = 'docker.at.lineskys.com:2678/multica/autopcr@' + DIGEST
 CONFIG = 'sha256:' + 'f' * 64
+OTHER = 'sha256:' + '1' * 64
 OLD_CONFIG = 'sha256:' + '0' * 64
 FALLBACK = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:002ab1c19cf1dfa04457ed04541cd560f11ec346a9c3364a2ea314fca2286927'
 IMAGE_B = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:' + 'c' * 64
@@ -273,31 +274,66 @@ class ReleaseGate(unittest.TestCase):
 
 
 class ManifestReceipt(unittest.TestCase):
-    def record(self, manifest, image_id=None, asset='d' * 64):
+    def record(self, body, image_id=None, asset='d' * 64):
         program = ('import {recordManifest} from "./scripts/ci-deploy.mjs";'
-                   'const base={Descriptor:{digest:"sha256:' + 'e' * 64 + '",platform:{architecture:"arm64",os:"linux"}},'
-                   'SchemaV2Manifest:{config:{digest:"sha256:' + 'f' * 64 + '"}}};'
-                   'const m=' + json.dumps(manifest) + ';'
-                   'const merged={Descriptor:{...base.Descriptor,...m.Descriptor},SchemaV2Manifest:{config:{...base.SchemaV2Manifest.config,...m.config}}};'
-                   'try{console.log(JSON.stringify(recordManifest(merged,"' + SOURCE + '","' + (image_id or 'sha256:' + 'f' * 64) + '","' + asset + '"))) }'
+                   'const m=' + json.dumps(body) + ';'
+                   'try{console.log(JSON.stringify(recordManifest(m,"' + SOURCE + '","'
+                   + (image_id or CONFIG) + '","' + asset + '"))) }'
                    'catch(e){console.log(JSON.stringify({error:e.message}))}')
         result = subprocess.run(['node', '--input-type=module', '-e', program], cwd=ROOT, text=True,
                                 capture_output=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    @staticmethod
+    def inspected(v2=None, oci=None, descriptor=None):
+        """Replicates docker manifest inspect --verbose output for either media type."""
+        body = {'Ref': 'docker.at.lineskys.com:2678/multica/autopcr:c7c4a117ffb0',
+                'Descriptor': {'digest': 'sha256:' + 'e' * 64,
+                               'platform': {'architecture': 'arm64', 'os': 'linux'}},
+                'Raw': '{"schemaVersion":2}'}
+        if descriptor:
+            body['Descriptor'].update(descriptor)
+        if v2 is not None:
+            body['SchemaV2Manifest'] = {'schemaVersion': 2, 'config': {'digest': v2}}
+        if oci is not None:
+            body['OCIManifest'] = {'schemaVersion': 2,
+                                   'mediaType': 'application/vnd.oci.image.manifest.v1+json',
+                                   'config': {'digest': oci}}
+        return body
+
     def test_derives_immutable_reference_from_registry_digest(self):
-        receipt = self.record({})
+        receipt = self.record(self.inspected(v2=CONFIG))
         self.assertEqual(receipt['image'], 'docker.at.lineskys.com:2678/multica/autopcr@sha256:' + 'e' * 64)
         self.assertEqual(receipt['source_sha'], SOURCE)
+        self.assertEqual(receipt['image_config'], CONFIG)
+
+    def test_accepts_oci_manifest_exported_by_containerd_store(self):
+        # Shape observed in job 3964: Ref/Descriptor/Raw/OCIManifest, no SchemaV2Manifest.
+        receipt = self.record(self.inspected(oci=CONFIG))
+        self.assertEqual(receipt['image'], 'docker.at.lineskys.com:2678/multica/autopcr@sha256:' + 'e' * 64)
+        self.assertEqual(receipt['image_config'], CONFIG)
+
+    def test_rejects_manifest_without_config_descriptor(self):
+        receipt = self.record(self.inspected())
+        self.assertEqual(receipt['error'], 'Registry manifest carries no config descriptor')
+        receipt = self.record({'Descriptor': self.inspected()['Descriptor']})
+        self.assertEqual(receipt['error'], 'Registry manifest carries no config descriptor')
+
+    def test_rejects_disagreeing_config_descriptors(self):
+        receipt = self.record(self.inspected(v2=CONFIG, oci=OTHER), image_id=CONFIG)
+        self.assertEqual(receipt['error'], 'Registry manifest config descriptors disagree')
 
     def test_rejects_non_arm64_registry_platform(self):
-        receipt = self.record({'Descriptor': {'platform': {'architecture': 'amd64', 'os': 'linux'}}})
+        receipt = self.record(self.inspected(v2=CONFIG,
+                                             descriptor={'platform': {'architecture': 'amd64', 'os': 'linux'}}))
         self.assertEqual(receipt['error'], 'Registry platform mismatch')
 
     def test_rejects_registry_config_mismatch(self):
-        receipt = self.record({}, image_id='sha256:' + '1' * 64)
-        self.assertIn('config differs', receipt['error'])
+        for body in (self.inspected(v2=CONFIG), self.inspected(oci=CONFIG)):
+            with self.subTest(body=sorted(body)):
+                receipt = self.record(body, image_id=OTHER)
+                self.assertIn('config differs', receipt['error'])
 
 
 if __name__ == '__main__':
