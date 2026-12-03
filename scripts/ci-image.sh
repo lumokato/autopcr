@@ -85,10 +85,9 @@ MANIFEST=$(mktemp)
 docker manifest inspect --insecure --verbose "$IMAGE:$TAG" > "$MANIFEST"
 # The published reference is derived from the verified digest, never from a tag.
 cat "$MANIFEST"
+VERIFIED_CONFIG=$(< "$DOCKER_CONFIG/autopcr-verified-config")
 node scripts/ci-deploy.mjs record "$MANIFEST" "$CI_IMAGE_RECEIPT" \
-  "$SOURCE_COMMIT" \
-  "$(< "$DOCKER_CONFIG/autopcr-verified-config")" \
-  "$ACTUAL"
+  "$SOURCE_COMMIT" "$VERIFIED_CONFIG" "$ACTUAL"
 rm -f "$MANIFEST"
 cat "$CI_IMAGE_RECEIPT"
 # Feature branches produce immutable candidates; only main advances latest.
