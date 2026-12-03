@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { run, publishWithRegctl, REGCTL_SHA256, REGCTL_URL } from './ci-registry.mjs';
+import { run, publishWithRegctl, REGCTL_SHA256, REGCTL_URL, diagnostic, command } from './ci-registry.mjs';
 
 const source = 'a'.repeat(40);
 const image = 'docker.at.lineskys.com:2678/multica/autopcr:' + source.slice(0, 12);
@@ -91,4 +91,31 @@ sha256sum() { read -r pin filename; test \"$pin\" = ${REGCTL_SHA256}; test \"$fi
       assert.equal(result.status === 0, scenario === 'good', result.stderr);
     }
   } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+test('diagnostics distinguish HTTP 4xx/5xx, timeouts and process failures without exposing stderr', () => {
+  for (const [stderr, expected] of [
+    ['unexpected http status code: 499; Authorization: Bearer ***', 'http=499'],
+    ['HTTP/2 503 url=https://user:***@registry/x?_state=private', 'http=503'],
+    ['response=401 unauthorized Basic fixture-secret', 'http=401'],
+    ['context deadline exceeded token=fixture-secret', 'reason=timeout'],
+    ['dial tcp: i/o timeout', 'reason=timeout'],
+    ['x509: certificate verify failed', 'reason=tls'],
+    ['connection reset by peer', 'reason=connection-reset'],
+    ['arbitrary private response fixture-secret', 'reason=unclassified'],
+  ]) {
+    const output = diagnostic({ status: 1, stderr });
+    assert(output.includes(expected), output);
+    assert(!output.includes('fixture-secret') && !output.includes('private') && !output.includes('https://'));
+  }
+  assert(diagnostic({ status: null, signal: 'SIGTERM', error: { code: 'ETIMEDOUT' } }).includes('spawn_error=ETIMEDOUT'));
+  assert(diagnostic({ status: null, error: { code: 'ENOBUFS' } }).includes('spawn_error=ENOBUFS'));
+});
+test('real failed child retains safe status and exit classification while dropping stderr secrets', () => {
+  assert.throws(() => command(process.execPath, ['-e', 'process.stderr.write("HTTP 502 Bearer fixture-secret https://user:pass@host/x?token=hidden"); process.exit(7)'], process.env), error => {
+    assert.match(error.message, /exit=7/);
+    assert.match(error.message, /http=502/);
+    assert(!error.message.includes('fixture-secret') && !error.message.includes('hidden') && !error.message.includes('user:pass'));
+    return true;
+  });
+  assert.equal(command(process.execPath, ['-e', 'process.stdout.write("manifest")'], process.env), 'manifest');
 });
