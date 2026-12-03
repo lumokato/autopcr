@@ -13,7 +13,7 @@ export const APP_NAME = 'autopcr-uk03-go8dtu';
 export const SERVICE = 'autopcr';
 // Registry digest verified and running before this pipeline existed; also the recovery floor.
 export const FALLBACK_IMAGE = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:002ab1c19cf1dfa04457ed04541cd560f11ec346a9c3364a2ea314fca2286927';
-const REGISTRY = 'docker.at.lineskys.com:2678/multica/autopcr@sha256:';
+const IMAGE_REPOSITORIES = ['docker.at.lineskys.com:2678/multica/autopcr', 'ghcr.io/lumokato/autopcr'];
 // Manifest config of FALLBACK_IMAGE; verified by container inspect on the production service
 // on 2026-11-13. A registry digest and this config are different identifiers and never compare.
 export const FALLBACK_CONFIG = 'sha256:d7d7e0553fd671416450b68dce67c6a0916bdca22189963645a7cfaf037ca747';
@@ -25,7 +25,7 @@ export const PRESERVED_FIELDS = ['name', 'appName', 'description', 'composeFile'
 
 const requireThat = (condition, message) => { if (!condition) throw new Error(message); };
 const digestOf = value => crypto.createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex').slice(0, 16);
-export const isImmutableImage = value => typeof value === 'string' && value.startsWith(REGISTRY) && /^[0-9a-f]{64}$/.test(value.slice(REGISTRY.length));
+export const isImmutableImage = value => typeof value === 'string' && IMAGE_REPOSITORIES.some(repository => value.startsWith(repository + '@sha256:') && /^[0-9a-f]{64}$/.test(value.slice(repository.length + 8)));
 
 // docker manifest inspect reports SchemaV2Manifest for Docker media types and
 // OCIManifest for OCI ones; both carry the same config descriptor.
@@ -38,14 +38,15 @@ function manifestConfigDigest(manifest) {
   return digests[0];
 }
 
-export function recordManifest(manifest, source, imageId, assetHash) {
+export function recordManifest(manifest, source, imageId, assetHash, repository = IMAGE_REPOSITORIES[0]) {
+  requireThat(IMAGE_REPOSITORIES.includes(repository), 'Unexpected image repository');
   requireThat(/^[0-9a-f]{40}$/.test(source), 'Invalid source SHA');
   const descriptor = manifest.Descriptor;
   requireThat(descriptor?.platform?.architecture === 'arm64' && descriptor.platform.os === 'linux', 'Registry platform mismatch');
   requireThat(/^sha256:[0-9a-f]{64}$/.test(descriptor.digest || ''), 'Invalid registry digest');
   requireThat(manifestConfigDigest(manifest) === imageId, 'Registry config differs from the verified local image');
   requireThat(/^[0-9a-f]{64}$/.test(assetHash), 'Invalid asset fingerprint');
-  return { source_sha: source, image: REGISTRY + descriptor.digest.slice(7), image_config: imageId, assetmgr_sha256: assetHash };
+  return { source_sha: source, image: repository + '@' + descriptor.digest, image_config: imageId, assetmgr_sha256: assetHash };
 }
 
 export function envValue(text, key) {
@@ -149,6 +150,7 @@ export async function release({ env, receipt, request, rollback = false, now = D
   };
 
   const before = await request('compose.one?composeId=' + COMPOSE_ID);
+  if (env.DOKPLOY_EXPECTED_GIT_URL) requireThat(before.customGitUrl === env.DOKPLOY_EXPECTED_GIT_URL, 'Dokploy repository differs from expected source');
   requireThat(before.composeId === COMPOSE_ID && before.appName === APP_NAME, 'Unexpected Dokploy compose');
   requireThat(before.sourceType === 'git' && before.customGitBranch === 'main' && before.composePath === './docker-compose.yaml', 'Dokploy git source changed');
   requireThat(before.composeStatus !== 'running', 'Another Dokploy deployment is running');
@@ -318,8 +320,8 @@ export async function dokployFetch(url, options, address = process.env.DOKPLOY_C
 async function main() {
   const mode = process.argv[2];
   if (mode === 'record') {
-    const [manifestFile, outputFile, source, imageId, assetHash] = process.argv.slice(3);
-    const receipt = recordManifest(JSON.parse(fs.readFileSync(manifestFile, 'utf8')), source, imageId, assetHash);
+    const [manifestFile, outputFile, source, imageId, assetHash, repository] = process.argv.slice(3);
+    const receipt = recordManifest(JSON.parse(fs.readFileSync(manifestFile, 'utf8')), source, imageId, assetHash, repository);
     fs.writeFileSync(outputFile, JSON.stringify(receipt) + '\n', { mode: 0o600 });
     console.log(JSON.stringify(receipt));
     return;
@@ -349,6 +351,7 @@ async function main() {
   const rollback = mode === 'rollback';
   if (mode === 'preflight') {
     const state = await request('compose.one?composeId=' + COMPOSE_ID);
+    if (process.env.DOKPLOY_EXPECTED_GIT_URL) requireThat(state.customGitUrl === process.env.DOKPLOY_EXPECTED_GIT_URL, 'Dokploy repository differs from expected source');
     requireThat(state.composeId === COMPOSE_ID && state.appName === APP_NAME && state.sourceType === 'git' && state.composePath === './docker-compose.yaml', 'Unexpected Dokploy compose');
     const containers = await request(`trpc/docker.getContainersByAppNameMatch?input=${encodeURIComponent(JSON.stringify({ json: { appName: APP_NAME, appType: 'docker-compose' } }))}`);
     requireThat(containers?.result?.data?.json, 'Container query returned no data');

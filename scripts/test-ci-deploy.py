@@ -80,7 +80,7 @@ const request = async (path, body) => {
   throw new Error('unexpected ' + op);
 };
 let clock = Date.parse('2026-11-13T14:00:00.000Z');
-const env = {GITHUB_REF: 'refs/heads/main', SOURCE_COMMIT: scenario.envSource ?? 'SOURCE_PLACEHOLDER'};
+const env = {GITHUB_REF: 'refs/heads/main', SOURCE_COMMIT: scenario.envSource ?? 'SOURCE_PLACEHOLDER', DOKPLOY_EXPECTED_GIT_URL: scenario.expectedGitUrl};
 const receipt = {
   source_sha: scenario.source ?? 'SOURCE_PLACEHOLDER',
   image: scenario.image ?? 'IMAGE_PLACEHOLDER',
@@ -109,6 +109,19 @@ class ReleaseGate(unittest.TestCase):
 
     def env_lines(self, outcome):
         return outcome['env'] + '\n'
+
+    def test_github_source_gate_rejects_old_repository_before_writes(self):
+        outcome = self.run_scenario(expectedGitUrl='https://github.com/lumokato/autopcr.git',
+                                    compose={'customGitUrl': 'https://git.at.lineskys.com:2678/lumokato/autopcr.git'})
+        self.assertFalse(outcome['ok'])
+        self.assertEqual(self.ops(outcome), ['compose.one'])
+
+    def test_ghcr_release_keeps_harbor_recovery_point(self):
+        image = 'ghcr.io/lumokato/autopcr@' + DIGEST
+        outcome = self.run_scenario(image=image)
+        self.assertTrue(outcome['ok'], outcome.get('error'))
+        self.assertEqual(outcome['result']['confirmed_image'], image)
+        self.assertEqual(outcome['result']['previous_image'], FALLBACK)
 
     def test_main_deploys_verified_digest_after_binding_deployment(self):
         outcome = self.run_scenario()
@@ -274,11 +287,11 @@ class ReleaseGate(unittest.TestCase):
 
 
 class ManifestReceipt(unittest.TestCase):
-    def record(self, body, image_id=None, asset='d' * 64):
+    def record(self, body, image_id=None, asset='d' * 64, repository='docker.at.lineskys.com:2678/multica/autopcr'):
         program = ('import {recordManifest} from "./scripts/ci-deploy.mjs";'
                    'const m=' + json.dumps(body) + ';'
                    'try{console.log(JSON.stringify(recordManifest(m,"' + SOURCE + '","'
-                   + (image_id or CONFIG) + '","' + asset + '"))) }'
+                   + (image_id or CONFIG) + '","' + asset + '",' + json.dumps(repository) + '))) }'
                    'catch(e){console.log(JSON.stringify({error:e.message}))}')
         result = subprocess.run(['node', '--input-type=module', '-e', program], cwd=ROOT, text=True,
                                 capture_output=True, timeout=60)
@@ -301,6 +314,12 @@ class ManifestReceipt(unittest.TestCase):
                                    'mediaType': 'application/vnd.oci.image.manifest.v1+json',
                                    'config': {'digest': oci}}
         return body
+
+    def test_github_repository_receipt_and_foreign_registry_rejection(self):
+        receipt = self.record(self.inspected(v2=CONFIG), repository='ghcr.io/lumokato/autopcr')
+        self.assertEqual(receipt['image'], 'ghcr.io/lumokato/autopcr@sha256:' + 'e' * 64)
+        for repository in ['ghcr.io/other/autopcr', 'https://ghcr.io/lumokato/autopcr', 'ghcr.io/lumokato/autopcr:latest']:
+            self.assertEqual(self.record(self.inspected(v2=CONFIG), repository=repository)['error'], 'Unexpected image repository')
 
     def test_derives_immutable_reference_from_registry_digest(self):
         receipt = self.record(self.inspected(v2=CONFIG))

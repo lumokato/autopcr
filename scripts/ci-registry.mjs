@@ -49,9 +49,10 @@ export function command(name, args, env) {
 }
 
 export async function run(mode, image, receiptFile, { env = process.env, exec = command } = {}) {
-  const match = /^([^/]+)\/(multica\/autopcr):([0-9a-f]{12})$/.exec(image || '');
+  const match = /^(docker\.at\.lineskys\.com:2678|ghcr\.io)\/(multica\/autopcr|lumokato\/autopcr):([0-9a-f]{12})$/.exec(image || '');
   assert(match, 'Invalid AutoPCR image reference');
-  const [, host, , tag] = match;
+  const [, host, repository, tag] = match;
+  assert((host === 'ghcr.io' && repository === 'lumokato/autopcr') || (host === 'docker.at.lineskys.com:2678' && repository === 'multica/autopcr'), 'Unexpected AutoPCR repository');
   assert(/^[0-9a-f]{40}$/.test(env.SOURCE_COMMIT || '') && tag === env.SOURCE_COMMIT.slice(0, 12), 'Source/tag mismatch');
   assert(mode === 'publish' || mode === 'promote', 'Unknown registry command');
   assert(mode !== 'promote' || env.GITHUB_REF === 'refs/heads/main', 'Only main may advance latest');
