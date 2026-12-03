@@ -13,9 +13,9 @@ jobs:
     # Select it explicitly instead of relying on the runner's older default.
     container:
       image: multica-ci:inf339-regctl
-      # CT101 has no tailnet route. Reuse UK03's existing TLS virtual host;
-      # preserve hostname/SNI, certificate verification and API authentication.
-      options: --add-host dokploy.ops.lumokato.com:144.21.61.163
+    env:
+      # Runner 12.13.2 drops container.options ExtraHosts; pin only the TLS dial address.
+      DOKPLOY_CONNECT_ADDRESS: 144.21.61.163
     timeout-minutes: 60
     steps:
       - name: Verify preinstalled publication tool before building

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { lookup } from 'node:dns/promises';
 import { execFileSync } from 'node:child_process';
 import { isIP } from 'node:net';
+import { request as httpsRequest } from 'node:https';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
@@ -288,6 +289,32 @@ export async function connectionEvidence(base) {
   return { hostname: base.hostname, port: base.port || '443', addresses, extra_hosts: extraHosts };
 }
 
+export async function dokployFetch(url, options, address = process.env.DOKPLOY_CONNECT_ADDRESS) {
+  if (!address) return fetch(url, options);
+  const target = new URL(url);
+  requireThat(target.hostname === 'dokploy.ops.lumokato.com' && isIP(address) === 4, 'Invalid Dokploy connection override');
+  // Connect by IP while preserving URL hostname for Host, SNI and TLS validation.
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(target, { method: options.method, headers: options.headers,
+      signal: options.signal, servername: target.hostname, agent: false,
+      lookup: (_host, opts, callback) => opts?.all
+        ? callback(null, [{ address, family: 4 }]) : callback(null, address, 4),
+    }, res => {
+      const chunks = [];
+      let size = 0;
+      res.on('data', chunk => {
+        size += chunk.length;
+        if (size > 8 * 1024 * 1024) res.destroy(new Error('Dokploy response exceeds limit'));
+        else chunks.push(chunk);
+      });
+      res.on('error', reject);
+      res.on('end', () => resolve(new Response([204, 205, 304].includes(res.statusCode) ? null : Buffer.concat(chunks), { status: res.statusCode, headers: res.headers })));
+    });
+    req.on('error', reject);
+    req.end(options.body);
+  });
+}
+
 async function main() {
   const mode = process.argv[2];
   if (mode === 'record') {
@@ -306,7 +333,7 @@ async function main() {
   const request = async (path, payload) => {
     let response;
     try {
-      response = await fetch(base.href.replace(/\/$/, '') + '/' + path, {
+      response = await dokployFetch(base.href.replace(/\/$/, '') + '/' + path, {
         method: payload === undefined ? 'GET' : 'POST',
         headers: { 'x-api-key': process.env.DOKPLOY_API_KEY, 'Content-Type': 'application/json' },
         body: payload === undefined ? undefined : JSON.stringify(payload),
