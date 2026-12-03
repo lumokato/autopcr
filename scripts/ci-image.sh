@@ -5,7 +5,7 @@ set -euo pipefail
 : "${HARBOR_PASSWORD:?}"
 [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
 test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
-REGISTRY=${HARBOR_REGISTRY:-172.16.4.1:8082}
+REGISTRY=${HARBOR_REGISTRY:-docker.at.lineskys.com:2678}
 IMAGE=$REGISTRY/multica/autopcr
 TAG=${SOURCE_COMMIT:0:12}
 # Digest receipt shared by the verification and deployment steps.
