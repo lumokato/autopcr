@@ -37,7 +37,13 @@ node() {
   if [[ "$2" = publish && "$PUBLISH_STATUS" != 0 ]]; then return "$PUBLISH_STATUS"; fi
   if [[ "$2" = promote && "$PROMOTE_STATUS" != 0 ]]; then return "$PROMOTE_STATUS"; fi
   case "$2" in
-    record) printf '%s\n' '{"source_sha":"'"$SOURCE_COMMIT"'","image":"docker.at.lineskys.com:2678/multica/autopcr@sha256:'"$(printf 'b%.0s' {1..64})"'"}' | tee "$4" ;;
+    publish) printf 'sha256:%s\n' "$(printf 'f%.0s' {1..64})" > "$DOCKER_CONFIG/autopcr-verified-config" ;;
+    record)
+      if [[ "$6" != "$(< "$DOCKER_CONFIG/autopcr-verified-config")" ]]; then
+        printf 'record did not receive the verified archive config\n' >&2
+        return 91
+      fi
+      printf '%s\n' '{"source_sha":"'"$SOURCE_COMMIT"'","image":"docker.at.lineskys.com:2678/multica/autopcr@sha256:'"$(printf 'b%.0s' {1..64})"'"}' | tee "$4" ;;
   esac
   return 0
 }
@@ -46,7 +52,8 @@ docker() {
   case "$1 $2" in
     'image inspect')
       if [[ "$*" = *Architecture* ]]; then printf 'arm64\n';
-      elif [[ "$*" = *'.Id'* ]]; then printf 'sha256:%s\n' "$(printf 'f%.0s' {1..64})";
+      # Containerd image ID is a manifest digest, distinct from config bytes.
+      elif [[ "$*" = *'.Id'* ]]; then printf 'sha256:%s\n' "$(printf 'd%.0s' {1..64})";
       else printf '%s\n' "$SOURCE_COMMIT"; fi ;;
     'manifest inspect') printf '%s\n' '{"Descriptor":{"digest":"sha256:'"$(printf 'b%.0s' {1..64})"'","platform":{"architecture":"arm64","os":"linux"}},"SchemaV2Manifest":{"config":{"digest":"sha256:'"$(printf 'f%.0s' {1..64})"'"}}}' ;;
     'create '*) printf 'probe-container\n' ;;
