@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 // No third-party dependencies: the existing multica-ci runner already provides Node.
 import fs from 'node:fs';
+import { lookup } from 'node:dns/promises';
+import { execFileSync } from 'node:child_process';
+import { isIP } from 'node:net';
+import { request as httpsRequest } from 'node:https';
 import crypto from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
@@ -257,6 +261,60 @@ export async function release({ env, receipt, request, rollback = false, now = D
   };
 }
 
+export function transportCodes(error) {
+  const allowed = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ENETUNREACH', 'EHOSTUNREACH', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'ERR_TLS_CERT_ALTNAME_INVALID']);
+  const found = new Set();
+  const walk = (value, depth = 0) => {
+    if (!value || depth > 5) return;
+    if (allowed.has(value.code)) found.add(value.code);
+    if (value.name === 'TimeoutError' || value.name === 'AbortError') found.add(value.name);
+    walk(value.cause, depth + 1);
+    if (Array.isArray(value.errors)) value.errors.forEach(e => walk(e, depth + 1));
+  };
+  walk(error);
+  return [...found].join(',') || 'unclassified';
+}
+
+export async function connectionEvidence(base) {
+  let addresses = [];
+  try { addresses = (await lookup(base.hostname, { all: true })).filter(v => isIP(v.address)).map(v => v.address); } catch {}
+  let extraHosts = null;
+  try {
+    const id = fs.readFileSync('/etc/hostname', 'utf8').trim();
+    if (/^[a-f0-9]{12,64}$/.test(id)) {
+      const result = JSON.parse(execFileSync('docker', ['inspect', '--format', '{{json .HostConfig.ExtraHosts}}', id], { timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }));
+      extraHosts = (result || []).filter(v => v.startsWith(base.hostname + ':') || v.startsWith(base.hostname + '=')).map(v => v.slice(base.hostname.length + 1)).filter(v => isIP(v));
+    }
+  } catch {}
+  return { hostname: base.hostname, port: base.port || '443', addresses, extra_hosts: extraHosts };
+}
+
+export async function dokployFetch(url, options, address = process.env.DOKPLOY_CONNECT_ADDRESS) {
+  if (!address) return fetch(url, options);
+  const target = new URL(url);
+  requireThat(target.hostname === 'dokploy.ops.lumokato.com' && isIP(address) === 4, 'Invalid Dokploy connection override');
+  // Connect by IP while preserving URL hostname for Host, SNI and TLS validation.
+  return new Promise((resolve, reject) => {
+    const req = httpsRequest(target, { method: options.method, headers: options.headers,
+      signal: options.signal, servername: target.hostname, agent: false,
+      lookup: (_host, opts, callback) => opts?.all
+        ? callback(null, [{ address, family: 4 }]) : callback(null, address, 4),
+    }, res => {
+      const chunks = [];
+      let size = 0;
+      res.on('data', chunk => {
+        size += chunk.length;
+        if (size > 8 * 1024 * 1024) res.destroy(new Error('Dokploy response exceeds limit'));
+        else chunks.push(chunk);
+      });
+      res.on('error', reject);
+      res.on('end', () => resolve(new Response([204, 205, 304].includes(res.statusCode) ? null : Buffer.concat(chunks), { status: res.statusCode, headers: res.headers })));
+    });
+    req.on('error', reject);
+    req.end(options.body);
+  });
+}
+
 async function main() {
   const mode = process.argv[2];
   if (mode === 'record') {
@@ -267,22 +325,23 @@ async function main() {
     return;
   }
   requireThat(mode === 'deploy' || mode === 'rollback' || mode === 'preflight', 'Expected record, preflight, deploy or rollback');
-  if (process.env.GITHUB_REF !== 'refs/heads/main') { console.log('Skip production deployment: non-main ref'); return; }
+  if (mode !== 'preflight' && process.env.GITHUB_REF !== 'refs/heads/main') { console.log('Skip production deployment: non-main ref'); return; }
   const base = new URL(process.env.DOKPLOY_API_URL);
   requireThat(base.protocol === 'https:' && !base.username && !base.password && !base.search && !base.hash, 'Invalid Dokploy API URL');
   requireThat(process.env.DOKPLOY_API_KEY, 'Missing Dokploy API key');
+  console.log('Dokploy connection ' + JSON.stringify(await connectionEvidence(base)));
   const request = async (path, payload) => {
     let response;
     try {
-      response = await fetch(base.href.replace(/\/$/, '') + '/' + path, {
+      response = await dokployFetch(base.href.replace(/\/$/, '') + '/' + path, {
         method: payload === undefined ? 'GET' : 'POST',
         headers: { 'x-api-key': process.env.DOKPLOY_API_KEY, 'Content-Type': 'application/json' },
         body: payload === undefined ? undefined : JSON.stringify(payload),
         signal: AbortSignal.timeout(30000),
         redirect: 'error',
       });
-    } catch {
-      throw new Error(path.split('?')[0] + ' transport failed; read deployment state before retrying');
+    } catch (error) {
+      throw new Error(path.split('?')[0] + ' transport failed codes=' + transportCodes(error) + '; read deployment state before retrying');
     }
     requireThat(response.ok, path.split('?')[0] + ' HTTP ' + response.status + '; read deployment state before retrying');
     return response.status === 204 ? null : response.json();
