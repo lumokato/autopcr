@@ -11,6 +11,7 @@ from ...model.error import AbortError
 from ..config import booltype, inttype
 from ..modulebase import default, description, name
 from .unit import UnitController
+from ...util.upgrade_cost import shop_price_tiers
 
 
 EXCEED_ALREADY = "already"
@@ -570,26 +571,10 @@ def build_shop_price_segments(
     quantity: int,
     price_lookup: Callable[[int, int], object],
 ) -> Tuple[ShopPriceSegment, ...]:
-    segments: List[ShopPriceSegment] = []
-    bought = max(0, exchange_count)
-    left = max(0, quantity)
-
-    while left > 0:
-        price = price_lookup(price_group, bought)
-        if price.buy_count_to == -1:
-            count = left
-        else:
-            count = min(left, price.buy_count_to - bought)
-        if count <= 0:
-            raise ValueError(f"女神商店价格区间异常: group={price_group}, count={bought}")
-        total = count * price.count
-        segments.append(
-            ShopPriceSegment(quantity=count, unit_price=price.count, total_price=total)
-        )
-        bought += count
-        left -= count
-
-    return tuple(segments)
+    return tuple(
+        ShopPriceSegment(quantity=count, unit_price=price, total_price=count * price)
+        for count, price in shop_price_tiers(price_group, max(0, exchange_count), quantity, price_lookup)
+    )
 
 
 @dataclass(frozen=True)
@@ -694,7 +679,7 @@ class smart_unit_enhance(UnitController):
             units.append(
                 Unique1GlowBallUnitInput(
                     unit_id=plan.unit_id,
-                    eligible=plan.target_rarity >= 5 and plan.will_exceed,
+                    eligible=slot is not None and plan.target_rarity >= 5 and plan.will_exceed,
                     unique1_equipped=bool(slot and slot.is_slot),
                     unique1_crafted=self.client.data.get_inventory(
                         (eInventoryType.Equip, unique1_id)
@@ -750,7 +735,7 @@ class smart_unit_enhance(UnitController):
             required = db.rarity_up_required.get(unit_id, {})
             rarities = range(unit.unit_rarity + 1, 6)
             star_supported = unit.unit_rarity >= 5 or all(
-                rarity in required for rarity in rarities
+                required.get(rarity, {}).get(token, 0) > 0 for rarity in rarities
             )
             star_cost = sum(
                 required.get(rarity, Counter()).get(token, 0)
@@ -794,6 +779,10 @@ class smart_unit_enhance(UnitController):
                 continue
             memory_id = db.unit_to_memory[plan.unit_id]
             item = shop_items[memory_id]
+            if not item.is_unlimited_stock and item.stock_count and item.stock_count > 0:
+                remaining = max(0, item.stock_count - (item.purchase_count or 0))
+                if plan.memory_purchase > remaining:
+                    raise AbortError(f"女神商店碎片{memory_id}需{plan.memory_purchase}，剩余{remaining}，未执行购买")
             exchange_count = item.exchange_count or 0
             segments = build_shop_price_segments(
                 item.price_group,
@@ -836,7 +825,11 @@ class smart_unit_enhance(UnitController):
             slot = unit.unique_equip_slot[0] if unit.unique_equip_slot else None
             actual_rank = (slot.rank or 0) if slot else 0
             actual_level = (slot.enhancement_level or 0) if slot else 0
-            actual_pt = (slot.enhancement_pt or 0) if slot else 0
+            if slot is None:
+                continue
+            if not slot.is_slot:
+                equip_id = db.unit_unique_equip[1][unit_id].equip_id
+                actual_rank = int(self.client.data.get_inventory((eInventoryType.Equip, equip_id)) > 0)
             limit = growth_limits.get(unit_id)
             free_rank = (limit.unique_equip_rank_1 or 0) if limit else 0
             free_pt = (limit.unique_equip_strength_point_1 or 0) if limit else 0
@@ -941,7 +934,7 @@ class smart_unit_enhance(UnitController):
     def _unique2_plans(
         self,
         unit_ids: Sequence[int],
-        growth_limits: Mapping[int, Optional[GrowthParameterUnique]],
+        planned_unique1: Set[int],
     ) -> List[Unique2UnitPlan]:
         max_level = db.unique_equipment_max_level.get(2, 0)
         if max_level <= 0:
@@ -962,7 +955,7 @@ class smart_unit_enhance(UnitController):
             target_pt = db.get_unique_equip_pt_from_level(2, max_level)
             current_pt = slot2.enhancement_pt or 0
             needed = max(0, target_pt - current_pt)
-            if not slot1.is_slot and not growth_limits.get(unit_id):
+            if not slot1.is_slot and unit_id not in planned_unique1:
                 result.append(
                     Unique2UnitPlan(
                         unit_id=unit_id,
@@ -980,9 +973,9 @@ class smart_unit_enhance(UnitController):
             kana = db.unit_data[unit_id].kana
             for kana_id in db.unit_kana_ids[kana]:
                 token = db.unit_to_pure_memory.get(kana_id)
-                if not token:
+                if not token or token in consume:
                     continue
-                count = min(left, inventory[token])
+                count = min(left, max(0, inventory[token] or 0))
                 if count:
                     consume[token] += count
                     left -= count
@@ -1046,7 +1039,8 @@ class smart_unit_enhance(UnitController):
             heart_keep,
         )
         purchases = self._purchase_plans(star_plan, shop_items)
-        unique2 = self._unique2_plans(unit_ids, growth_limits)
+        planned_unique1 = {item.unit_id for item in unique1.units if item.source.eligible and item.target_level > 0}
+        unique2 = self._unique2_plans(unit_ids, planned_unique1)
 
         relevant_specific_rings = {
             source.specific_ring_id for source in star_inputs
@@ -1212,7 +1206,8 @@ class smart_unit_enhance(UnitController):
                 segment.total_price,
             )
 
-    async def _execute_star_exceed(self, plan: SmartEnhancePlan) -> None:
+    async def _execute_star_exceed(self, plan: SmartEnhancePlan) -> Set[int]:
+        blocked: Set[int] = set()
         purchases = {item.unit_id: item for item in plan.goddess_purchases}
         for item in plan.star_exceed.units:
             has_action = (
@@ -1230,7 +1225,19 @@ class smart_unit_enhance(UnitController):
             self.unit_id = item.unit_id
             try:
                 if item.unit_id in purchases:
-                    await self._execute_purchase(purchases[item.unit_id])
+                    purchase = purchases[item.unit_id]
+                    token = (eInventoryType.Item, purchase.memory_id)
+                    before = self.client.data.get_inventory(token)
+                    if before != item.source.memory_inventory or self.unit.unit_rarity != item.source.current_rarity:
+                        raise AbortError('碎片库存或星级已变化，取消购买')
+                    required_mana = sum(10_000 * r for r in range(self.unit.unit_rarity + 1, item.target_rarity + 1))
+                    if item.will_exceed and not self.unit.exceed_stage:
+                        required_mana += db.exceed_level_unit_required[item.unit_id].consume_num_2
+                    if self.client.data.get_mana(include_bank=True) < required_mana:
+                        raise AbortError('升星与突破玛娜不足，取消购买')
+                    await self._execute_purchase(purchase)
+                    if self.client.data.get_inventory(token) < before + purchase.quantity:
+                        raise AbortError('购买后碎片不足，跳过后续强化')
 
                 if self.unit.unit_rarity < item.target_rarity:
                     mana = sum(
@@ -1294,13 +1301,17 @@ class smart_unit_enhance(UnitController):
                         ],
                     )
             except Exception as error:
+                blocked.add(item.unit_id)
                 self._warn(f"{self.unit_name}星级/突破执行失败：{error}")
+        return blocked
 
     async def _execute_unique1_glow_balls(
-        self, result: Unique1GlowBallPlanningResult
+        self, result: Unique1GlowBallPlanningResult, blocked_units: Optional[Set[int]] = None
     ) -> Set[int]:
-        blocked: Set[int] = set()
+        blocked = set(blocked_units or ())
         for assignment in result.assignments:
+            if assignment.unit_id in blocked:
+                continue
             self.unit_id = assignment.unit_id
             try:
                 if self.unit.unit_rarity < 5 or not self.unit.exceed_stage:
@@ -1349,6 +1360,8 @@ class smart_unit_enhance(UnitController):
                 continue
             self.unit_id = item.unit_id
             try:
+                if not self.unit.unique_equip_slot[0].is_slot:
+                    raise AbortError('专武1尚未装备，跳过专武2')
                 slot = self.unit.unique_equip_slot[1]
                 if (slot.enhancement_level or 0) < item.target_level:
                     log_start = len(self.log)
@@ -1387,6 +1400,8 @@ class smart_unit_enhance(UnitController):
                 current_level = slot.enhancement_level or 0
                 if current_level >= item.target_level:
                     continue
+                if item.heart_use and self.client.data.get_inventory(db.xinsui) < result.heart_keep + item.heart_use:
+                    raise AbortError('本次消耗将低于心碎保留量')
                 limit = await self.is_unique_growth_unit()
                 log_start = len(self.log)
                 try:
@@ -1418,10 +1433,8 @@ class smart_unit_enhance(UnitController):
                 f"玛娜：钱包提取{mana_drawn / self.E:.2f}亿，"
                 f"当前{self.client.data.get_mana() / self.E:.2f}亿"
             )
-        await self._execute_star_exceed(plan)
-        blocked_glow_ball_units = await self._execute_unique1_glow_balls(
-            plan.unique1_glow_balls
-        )
-        await self._execute_unique2(plan.unique2, blocked_glow_ball_units)
-        await self._execute_unique1(plan.unique1, blocked_glow_ball_units)
+        blocked = await self._execute_star_exceed(plan)
+        blocked = await self._execute_unique1_glow_balls(plan.unique1_glow_balls, blocked)
+        await self._execute_unique1(plan.unique1, blocked)
+        await self._execute_unique2(plan.unique2, blocked)
         self._log("执行结束，失败项见警告" if self.is_warn else "执行完成")

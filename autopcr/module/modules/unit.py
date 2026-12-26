@@ -2,6 +2,8 @@ from collections import Counter
 from typing import Set
 
 from ...util.linq import flow
+from ...util.ex_equip_match import matches_ex_equip
+from ...util.upgrade_cost import shop_price_tiers
 from ...util.logger import instance as logger
 
 from ...model.custom import ItemType
@@ -342,6 +344,9 @@ class UnitController(Module):
                 if bad:
                     bad_list = ' '.join([f"{db.get_inventory_name_san(item)}缺少{cnt}片" for item, cnt in bad.items()])
                     raise AbortError(f"制作{self.unit_name}专武1所需材料不足: {bad_list}")
+                mana = db.unique_equipment_craft_mana[equip_id]
+                if not await self.client.prepare_mana(mana):
+                    raise AbortError(f"制作专武1需要{mana}玛娜，当前不足")
                 self._log(f"{self.unit_name}制作专武1")
                 equip_recipe_dict = Counter({item: cnt for item, cnt in demand.items() if db.is_equip(item) or item == db.xinsui})
                 item_recipe_dict = demand - equip_recipe_dict
@@ -360,15 +365,18 @@ class UnitController(Module):
             await self.unit_level_up_aware(require_level)
 
         # 先判断整个突破过程是否可行
-        start_rank = self.unit.unique_equip_slot[0].rank if not limit else max(self.unit.unique_equip_slot[0].rank, limit.unique_equip_rank_1)
+        if not self.unit.unique_equip_slot:
+            raise AbortError(f"{self.unit_name}专武1未实装")
+        start_rank = self.unit.unique_equip_slot[0].rank or 0
+        if limit:
+            start_rank = max(start_rank, limit.unique_equip_rank_1 or 0)
+        if not start_rank and self.client.data.get_inventory((eInventoryType.Equip, db.unit_unique_equip[1][self.unit_id].equip_id)):
+            start_rank = 1  # 成品只需穿戴，无需再准备制作材料
         demand = db.get_unique_equip_material_demand(self.unit_id, 1, start_rank, target_rank)
         bad = self.client.data.get_not_enough_item(demand)
         if bad:
             bad_list = ','.join([f"{db.get_inventory_name_san(item)}缺少{cnt}片" for item, cnt in bad.items()])
             raise AbortError(f"{self.unit_name}专武1突破至{target_rank}品级所需材料不足: {bad_list}")
-
-        if not self.unit.unique_equip_slot:
-            raise AbortError(f"{self.unit_name}专武1未实装")
 
         if self.unit.unique_equip_slot[0].is_slot == 0:
             self._log(f"{self.unit_name}专武1突破至{target_rank}品级需要先装备专武1")
@@ -390,7 +398,9 @@ class UnitController(Module):
                 bad_list = '.'.join([f"{db.get_inventory_name_san(item)}缺少{cnt}片" for item, cnt in bad.items()])
                 raise AbortError(f"{self.unit_name}专武1突破至{target_rank}品级所需材料不足: {bad_list}")
 
-            mana = (target_rank - current_rank) * 1000000 # TODO 随便设的
+            equip_id = db.unit_unique_equip[1][self.unit_id].equip_id
+            mana = sum(db.unique_equipment_rank_up[equip_id][rank].crafted_cost
+                       for rank in range(current_rank, target_rank))
             if not (await self.client.prepare_mana(mana)):
                 raise AbortError(f"{self.unit_name}专武1突破至{target_rank}品级需要{mana}玛娜，当前玛娜不足")
 
@@ -541,23 +551,19 @@ class UnitController(Module):
 
         items = [item for item in shop.item_list if item.item_id == self.memory_id and not item.sold]
 
-        cost = 0
         golds = client.data.get_shop_gold(shop_id)
-        for item in items: # it should be one
-            total_price = db.get_shop_item_buy_total_price(item.price_group, item.exchange_count, gap)
+        for item in items:
+            tiers = list(shop_price_tiers(item.price_group, item.exchange_count or 0, gap, db.get_shop_item_price_info))
+            total_price = sum(count * price for count, price in tiers)
             if golds < total_price:
                 self._log(f"女神币{golds}<{total_price}, 无法购买")
                 return gap
-            while gap > 0:
-                info = db.get_shop_item_price_info(item.price_group, item.exchange_count)
-                cnt = gap if info.buy_count_to == -1 else min(gap, info.buy_count_to - item.exchange_count)
-                assert cnt > 0, '怎么会出现0个的情况呢？'
-                cost = cnt * info.count
+            for cnt, price in tiers:
+                cost = cnt * price
                 ret = await client.shop_buy(shop_id, item.slot_id, cnt, cost)
                 msg = await client.serlize_reward(ret.purchase_list)
                 self._log(f"花费{cost}母猪石购买了{msg}")
                 gap -= cnt
-                item.exchange_count += cnt
                 golds -= cost
         return gap
 
@@ -661,6 +667,12 @@ class UnitController(Module):
                 if ex_id == -1:
                     continue
 
+                if ex_id > 0:
+                    slots = db.unit_ex_equipment_slot.get(self.unit_id)
+                    category = getattr(slots, f'slot_category_{slot}', None)
+                    if not matches_ex_equip(db, self.unit_id, category, db.ex_equipment_data.get(ex_id)):
+                        self._warn(f"{self.unit_name}的{slot}号EX装属性或类别不匹配，跳过")
+                        continue
                 unit_ex_equip = ex_slots_func(self.unit)[slot - 1]
                 if unit_ex_equip.serial_id == 0 and ex_id == 0:
                     continue
