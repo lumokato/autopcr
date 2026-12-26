@@ -356,6 +356,8 @@ class UnitController(Module):
             await self.client.equipment_multi_enhance_unique(self.unit_id, 1, mana, [], [], [], [], [], 0, 1, [], 0)
 
     async def unit_unique_equip1_rank_up_aware(self, target_rank: int):
+        if not self.unit.unique_equip_slot:
+            raise AbortError(f"{self.unit_name}专武1未实装")
         limit = await self.is_unique_growth_unit()
         require_level = db.get_unique_equip_rank_required_level(1, self.unit_id, target_rank)
         if require_level > self.unit.unit_level:
@@ -365,8 +367,6 @@ class UnitController(Module):
             await self.unit_level_up_aware(require_level)
 
         # 先判断整个突破过程是否可行
-        if not self.unit.unique_equip_slot:
-            raise AbortError(f"{self.unit_name}专武1未实装")
         start_rank = self.unit.unique_equip_slot[0].rank or 0
         if limit:
             start_rank = max(start_rank, limit.unique_equip_rank_1 or 0)
@@ -458,15 +458,17 @@ class UnitController(Module):
             await self.client.multi_enhance_unique_2(self.unit_id, current_level, target_level, items)
 
     async def unit_unique_equip1_enhance_aware(self, target_level: int, limit: Union[GrowthParameterUnique, None] = None):
+        if not self.unit.unique_equip_slot:
+            raise AbortError(f"{self.unit_name}专武1未实装")
         target_pt = db.get_unique_equip_pt_from_level(1, target_level)
-        if limit and target_pt > limit.unique_equip_strength_point_1 and self.unit.unique_equip_slot[0].enhancement_pt < limit.unique_equip_strength_point_1:
+        if limit and target_pt > limit.unique_equip_strength_point_1 and (self.unit.unique_equip_slot[0].enhancement_pt or 0) < limit.unique_equip_strength_point_1:
             level = db.get_unique_equip_level_from_pt(1, limit.unique_equip_strength_point_1)
             self._log(f"目标专武1等级{target_level}超过了免费可提升等级{level},先提升至等级{level}")
             await self.unit_unique_equip1_enhance_aware(level, limit)
 
         target_rank = db.get_unique_equip_rank_from_level(1, target_level)
 
-        if target_rank > self.unit.unique_equip_slot[0].rank:
+        if not self.unit.unique_equip_slot[0].is_slot or target_rank > (self.unit.unique_equip_slot[0].rank or 0):
             self._log(f"{self.unit_name}专武1升至{target_level}级需要先突破至{target_rank}品级")
             await self.unit_unique_equip1_rank_up_aware(target_rank)
 
@@ -1181,9 +1183,8 @@ class unit_evolution(UnitController):
                     f"，最大可升级至{to_rarity}星"
                 )
 
-            # 1->2需要2w mana，2->3需要3w mana，以此类推
             mana = sum(
-                10_000 * i for i in range(self.unit.unit_rarity + 1, to_rarity + 1)
+                db.unit_rarity[self.unit_id][i].consume_gold for i in range(self.unit.unit_rarity + 1, to_rarity + 1)
             )
             if not await self.client.prepare_mana(mana):  # 这点mana都没了吗
                 raise AbortError(f"mana不足，升星共需{mana}")

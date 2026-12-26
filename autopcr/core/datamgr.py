@@ -219,9 +219,14 @@ class datamgr(BaseModel, Component[apiclient]):
         for kana_id in db.unit_kana_ids[kana]:
             if kana_id in db.unit_to_pure_memory:
                 token = db.unit_to_pure_memory[kana_id]
-                cnt = min(num, self.get_inventory(token))
-                ret[token] += cnt
-                num -= cnt
+                if token in ret:
+                    continue
+                cnt = min(num, max(0, self.get_inventory(token)))
+                if cnt:
+                    ret[token] = cnt
+                    num -= cnt
+                if not num:
+                    break
         if num > 0:
             return Counter()
         return ret

@@ -1224,13 +1224,19 @@ class smart_unit_enhance(UnitController):
 
             self.unit_id = item.unit_id
             try:
+                mana = sum(db.unit_rarity[item.unit_id][r].consume_gold
+                           for r in range(self.unit.unit_rarity + 1, item.target_rarity + 1))
+                if item.exceed_ring_id and not self.unit.exceed_stage:
+                    keep = plan.star_exceed.general_ring_keep if item.exceed_method == EXCEED_GENERAL_RING else 0
+                    if self.client.data.get_inventory((eInventoryType.Item, item.exceed_ring_id)) <= keep:
+                        raise AbortError('突破戒指不足或已达到保留量')
                 if item.unit_id in purchases:
                     purchase = purchases[item.unit_id]
                     token = (eInventoryType.Item, purchase.memory_id)
                     before = self.client.data.get_inventory(token)
                     if before != item.source.memory_inventory or self.unit.unit_rarity != item.source.current_rarity:
                         raise AbortError('碎片库存或星级已变化，取消购买')
-                    required_mana = sum(10_000 * r for r in range(self.unit.unit_rarity + 1, item.target_rarity + 1))
+                    required_mana = mana
                     if item.will_exceed and not self.unit.exceed_stage:
                         required_mana += db.exceed_level_unit_required[item.unit_id].consume_num_2
                     if self.client.data.get_mana(include_bank=True) < required_mana:
@@ -1240,12 +1246,6 @@ class smart_unit_enhance(UnitController):
                         raise AbortError('购买后碎片不足，跳过后续强化')
 
                 if self.unit.unit_rarity < item.target_rarity:
-                    mana = sum(
-                        10_000 * rarity
-                        for rarity in range(
-                            self.unit.unit_rarity + 1, item.target_rarity + 1
-                        )
-                    )
                     if not await self.client.prepare_mana(mana):
                         raise AbortError(f"升星需要Mana {mana}，当前不足")
                     memory_token = (
@@ -1262,6 +1262,8 @@ class smart_unit_enhance(UnitController):
                         ),
                     )
 
+                if self.unit.unit_rarity < item.target_rarity:
+                    raise AbortError('升星后未达到计划星级')
                 if self.unit.exceed_stage:
                     continue
                 if not item.will_exceed or self.unit.unit_rarity < 5:
