@@ -4,6 +4,7 @@ EX装备分析与清理共用的辅助类
 from dataclasses import dataclass
 from typing import Dict, Set, Tuple
 from ...db.database import db
+from ...util.ex_equip_match import matches_ex_equip
 from ...model.enums import eInventoryType
 from ...model.common import ExtraEquipChangeSlot, ExtraEquipChangeUnit
 
@@ -521,7 +522,7 @@ class ExEquipRecommender:
             if category is not None:
                 available_ex_equips = [
                     ex_id for ex_id, ex_data in db.ex_equipment_data.items()
-                    if ex_data.category == category and db.get_ex_equip_rarity(ex_id) == ExEquipConstants.RARITY_GOLD
+                    if matches_ex_equip(db, unit_id, category, ex_data) and db.get_ex_equip_rarity(ex_id) == ExEquipConstants.RARITY_GOLD
                 ]
 
         if not available_ex_equips:

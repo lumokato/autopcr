@@ -1942,6 +1942,13 @@ class database():
             )
 
     @lazy_property
+    def ex_equipment_restriction_units(self) -> Dict[int, set[int]]:
+        with self.dbmgr.session() as session:
+            return (ExEquipmentRestrictionUnit.query(session)
+                    .group_by(lambda row: row.restriction_id)
+                    .to_dict(lambda group: group.key, lambda group: {row.unit_id for row in group}))
+
+    @lazy_property
     def ex_equipment_data(self) -> Dict[int, ExEquipmentDatum]:
         with self.dbmgr.session() as db:
             return (

@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Dict, List, Tuple
 
 from ...db.database import db
+from ...util.ex_equip_match import matches_ex_equip
 from .exequip_helpers import ExEquipConstants, ExEquipPowerCalculator, ExEquipRecommender
 
 
@@ -663,7 +664,7 @@ class ExEquipCleanupAnalyzer:
                 if not slot_data:
                     continue
                 category = [slot_data.slot_category_1, slot_data.slot_category_2, slot_data.slot_category_3][slot - 1]
-                if category != ex_data.category:
+                if not matches_ex_equip(db, unit_id, category, ex_data):
                     continue
                 current_power = self.calculator.calculate_power_increase_at_current_state(
                     unit_id,
