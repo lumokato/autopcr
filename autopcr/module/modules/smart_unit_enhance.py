@@ -8,7 +8,8 @@ from ...db.models import GrowthParameterUnique
 from ...model.common import InventoryInfoPost, ShopItem
 from ...model.enums import eInventoryType, eSystemId
 from ...model.error import AbortError
-from ..config import booltype, inttype
+from ..config import booltype, inttype, unitlist
+from .sync_growth import SyncGrowthController
 from ..modulebase import default, description, name
 from .unit import UnitController
 from ...util.upgrade_cost import shop_price_tiers
@@ -89,6 +90,7 @@ def plan_star_and_exceed(
     ring_inventory: Mapping[int, int],
     general_ring_id: int,
     general_ring_keep: int,
+    *, buy_farmable: bool = False,
 ) -> StarExceedPlanningResult:
     """Plan star and exceed upgrades without mutating account state."""
     plans: List[StarExceedPlan] = []
@@ -108,7 +110,7 @@ def plan_star_and_exceed(
                 plan.star_memory_use = source.star_memory_cost
                 memory -= source.star_memory_cost
                 plan.target_rarity = 5
-            elif not source.farmable and source.can_purchase_memory:
+            elif (buy_farmable or not source.farmable) and source.can_purchase_memory:
                 plan.star_memory_use = memory
                 plan.star_memory_buy = source.star_memory_cost - memory
                 memory = 0
@@ -194,7 +196,7 @@ def plan_star_and_exceed(
             plan.exceed_memory_use = demand
             plan.memory_after -= demand
             plan.will_exceed = True
-        elif not source.farmable and source.can_purchase_memory:
+        elif (buy_farmable or not source.farmable) and source.can_purchase_memory:
             plan.exceed_method = EXCEED_MEMORY
             plan.exceed_memory_use = plan.memory_after
             plan.exceed_memory_buy = demand - plan.memory_after
@@ -622,20 +624,7 @@ class SmartEnhancePlan:
         return max(0, self.resources.amulets - self.amulet_inventory)
 
 
-@description(
-    "自动规划全部已持有角色的五星、等级突破、专武2和专武1。"
-    "\n地图可刷角色不使用母猪石；不可刷角色可购买碎片升五星，40片突破可继续购买，120片突破只使用戒指。"
-    "\n未开专武1且升星、突破后角色碎片不足50时，可使用保留数量之外的专武球，并从最低等级的专武球开始分配。"
-    "\n专武1保留设置数量的心碎，依次优先完成仅差10/20心碎的角色、平铺到130级、再优先提升已有高等级专武；10/20心碎收尾角色缺少不可刷碎片时会使用母猪石补齐。"
-    "\n默认仅预览，开启执行后会先从可可萝钱包将玛娜提至持有上限。"
-)
-@name("智能强化所有角色")
-@booltype("smart_unit_enhance_execute", "执行强化", False)
-@inttype("smart_unit_enhance_ring_keep", "通用戒指保留", 10, list(range(101)))
-@inttype("smart_unit_enhance_ball_keep", "专武球保留", 3, [0, 1, 3, 5])
-@inttype("smart_unit_enhance_heart_keep", "心碎保留", 500, list(range(5001)))
-@default(False)
-class smart_unit_enhance(UnitController):
+class EnhanceController(UnitController):
     async def _growth_limits(
         self, unit_ids: Sequence[int]
     ) -> Dict[int, Optional[GrowthParameterUnique]]:
@@ -779,7 +768,7 @@ class smart_unit_enhance(UnitController):
                 continue
             memory_id = db.unit_to_memory[plan.unit_id]
             item = shop_items[memory_id]
-            if not item.is_unlimited_stock and item.stock_count and item.stock_count > 0:
+            if not item.is_unlimited_stock and item.stock_count is not None:
                 remaining = max(0, item.stock_count - (item.purchase_count or 0))
                 if plan.memory_purchase > remaining:
                     raise AbortError(f"女神商店碎片{memory_id}需{plan.memory_purchase}，剩余{remaining}，未执行购买")
@@ -1088,6 +1077,10 @@ class smart_unit_enhance(UnitController):
             f"保留{unique1.heart_keep}{heart_extra}"
         )
         glow_balls = plan.unique1_glow_balls
+        saved = sum(db.get_unique_equip_material_demand(
+            a.unit_id, 1, 0, db.growth_parameter_unique[a.growth_id].unique_equip_rank_1
+        )[db.xinsui] for a in glow_balls.assignments)
+        self._log(f'突破戒指仅替代记忆碎片；专武球免费上限内预计节省{saved}心碎（含大心折算）')
         self._log(
             f"专武球：库存{glow_balls.inventory}/消耗{resources.unique1_glow_balls}/"
             f"保留{glow_balls.keep}（最低等级优先）"
@@ -1207,9 +1200,12 @@ class smart_unit_enhance(UnitController):
             )
 
     async def _execute_star_exceed(self, plan: SmartEnhancePlan) -> Set[int]:
+        return await self._apply_stars(plan.star_exceed, plan.goddess_purchases)
+
+    async def _apply_stars(self, stars: StarExceedPlanningResult, orders: Sequence[GoddessPurchasePlan]) -> Set[int]:
         blocked: Set[int] = set()
-        purchases = {item.unit_id: item for item in plan.goddess_purchases}
-        for item in plan.star_exceed.units:
+        purchases = {item.unit_id: item for item in orders}
+        for item in stars.units:
             has_action = (
                 item.target_rarity > item.source.current_rarity
                 or item.unit_id in purchases
@@ -1227,7 +1223,7 @@ class smart_unit_enhance(UnitController):
                 mana = sum(db.unit_rarity[item.unit_id][r].consume_gold
                            for r in range(self.unit.unit_rarity + 1, item.target_rarity + 1))
                 if item.exceed_ring_id and not self.unit.exceed_stage:
-                    keep = plan.star_exceed.general_ring_keep if item.exceed_method == EXCEED_GENERAL_RING else 0
+                    keep = stars.general_ring_keep if item.exceed_method == EXCEED_GENERAL_RING else 0
                     if self.client.data.get_inventory((eInventoryType.Item, item.exceed_ring_id)) <= keep:
                         raise AbortError('突破戒指不足或已达到保留量')
                 if item.unit_id in purchases:
@@ -1415,6 +1411,21 @@ class smart_unit_enhance(UnitController):
             except Exception as error:
                 self._warn(f"{self.unit_name}专武1强化失败：{error}")
 
+
+@description(
+    "自动规划全部已持有角色的五星、等级突破、专武2和专武1。"
+    "\n地图可刷角色不使用母猪石；不可刷角色可购买碎片升五星，40片突破可继续购买，120片突破只使用戒指。"
+    "\n未开专武1且升星、突破后角色碎片不足50时，可使用保留数量之外的专武球，并从最低等级的专武球开始分配。"
+    "\n专武1保留设置数量的心碎，依次优先完成仅差10/20心碎的角色、平铺到130级、再优先提升已有高等级专武；10/20心碎收尾角色缺少不可刷碎片时会使用母猪石补齐。"
+    "\n默认仅预览，玛娜按需提取。"
+)
+@name("智能强化所有角色")
+@booltype("smart_unit_enhance_execute", "执行强化", False)
+@inttype("smart_unit_enhance_ring_keep", "通用戒指保留", 10, list(range(101)))
+@inttype("smart_unit_enhance_ball_keep", "专武球保留", 3, [0, 1, 3, 5])
+@inttype("smart_unit_enhance_heart_keep", "心碎保留", 500, list(range(5001)))
+@default(False)
+class smart_unit_enhance(EnhanceController):
     async def do_task(self, client: pcrclient):
         self.client = client
         execute = self.get_config("smart_unit_enhance_execute")
@@ -1429,14 +1440,63 @@ class smart_unit_enhance(UnitController):
                 f"库存{plan.amulet_inventory}，缺口{plan.amulet_deficit}；未执行任何强化"
             )
 
-        mana_drawn = await self.client.draw_from_bank_to_limit()
-        if mana_drawn:
-            self._log(
-                f"玛娜：钱包提取{mana_drawn / self.E:.2f}亿，"
-                f"当前{self.client.data.get_mana() / self.E:.2f}亿"
-            )
+        before = self.client.data.get_inventory(db.xinsui) + 10 * self.client.data.get_inventory(db.heart)
         blocked = await self._execute_star_exceed(plan)
         blocked = await self._execute_unique1_glow_balls(plan.unique1_glow_balls, blocked)
         await self._execute_unique1(plan.unique1, blocked)
         await self._execute_unique2(plan.unique2, blocked)
+        after = self.client.data.get_inventory(db.xinsui) + 10 * self.client.data.get_inventory(db.heart)
+        self._log(f'心碎折合余额：{before} → {after}，实际净消耗{before - after}')
         self._log("执行结束，失败项见警告" if self.is_warn else "执行完成")
+
+
+@name('新角色一键养成')
+@description('仅处理指定角色。用母猪石补五星和40片突破（含可刷角色）；优先专属戒指，通用留底后先120再40。免费同步装备，补齐等级和技能，不碰专武和原矿。')
+@unitlist('new_unit_ids', '指定新角色（必选）')
+@inttype('new_unit_ring_keep', '通用戒指保留', 0, list(range(101)))
+@booltype('new_unit_execute', '执行养成', False)
+@default(False)
+class new_unit_growth(EnhanceController, SyncGrowthController):
+    async def do_task(self, client: pcrclient):
+        self.client = client
+        self.use_raw_ore = False
+        ids = sorted({int(uid) for uid in self.get_config('new_unit_ids')})
+        if not ids or any(uid not in client.data.unit or uid not in db.unit_to_memory for uid in ids):
+            raise AbortError('请明确选择已持有且支持养成的角色，不会自动选择全员')
+        target = self._current_sync_state()
+        if not target.rank:
+            raise AbortError('同步器尚未开放，未执行养成')
+        shop = self._goddess_shop_items((await client.get_shop_item_list()).shop_list or [])
+        inputs, rings, ring_id = self._star_inputs(ids, shop)
+        stars = plan_star_and_exceed(inputs, rings, ring_id, self.get_config('new_unit_ring_keep'),
+                                     buy_farmable=True)
+        orders = self._purchase_plans(stars, shop)
+        cost = sum(order.total_price for order in orders)
+        self._log(f'仅选中{len(ids)}人，免费同步到{self._format_state(target)}，预计母猪石{cost}')
+        for item in stars.units:
+            self._log(f'{db.get_unit_name(item.unit_id)}：{item.target_rarity}星，补买{item.memory_purchase}片，'
+                      f'戒指{int(bool(item.exceed_ring_id))}，碎片突破{item.exceed_memory_use + item.exceed_memory_buy}片')
+            if item.notes:
+                self._warn('；'.join(item.notes))
+        if not self.get_config('new_unit_execute'):
+            return
+        if cost > client.data.get_shop_gold(eSystemId.MEMORY_PIECE_SHOP):
+            raise AbortError('母猪石不足，未执行养成')
+        blocked = await self._apply_stars(stars, orders)
+        for uid in ids:
+            if uid in blocked:
+                continue
+            self.unit_id = uid
+            try:
+                # Raise the level first; skills may still be locked at the initial rank.
+                free_level = min(self._unit_level_skill_targets(uid)[0],
+                                 client.data.get_synchro_parameter().unit_level or 0)
+                if self.unit.unit_level < free_level:
+                    await client.unit_free_level_up(uid, free_level)
+                await self._reach_state(target, free_only=True)
+                await self._sync_level_and_skills(uid)
+                if not self._is_unit_synced_to_limits(uid, target) or (self.unit.unit_rarity < 5 or not self.unit.exceed_stage):
+                    raise AbortError('同步后仍未达到目标练度')
+                self._log(f'{self.unit_name}：{self.unit.unit_rarity}星，突破{self.unit.exceed_stage}，等级{self.unit.unit_level}')
+            except Exception as error:
+                self._warn(f'{self.unit_name}同步失败：{error}')

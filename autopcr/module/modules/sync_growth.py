@@ -1,5 +1,5 @@
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import List, Set, Tuple
 
 from ...core.pcrclient import pcrclient
@@ -12,6 +12,11 @@ from ..modulebase import *
 from .unit import UnitController
 from ...util.unit_batch import UnitBatchLog
 
+# 资源策略（可刷性 / 阶段 / 购买 / 保留与优先级）：
+# 装备碎片：可刷 / 当前锚点优先、下阶老件次之 / 地下城限额 / 先扣同款库存。
+# 原矿：稀缺 / 仅实际推进 / 不买 / 按品级合并、缺矿先换锚点，再停止。
+# 记忆：全员可刷则等，指定新角色例外 / 升五星后突破 / 只补差额 / 120片只用戒指。
+# 戒指：专属优先，通用留底后先120再40；专武球和心碎不参与新角色升星突破。
 SYNC_STAGE_ORDER = [6, 4, 2, 5, 3, 1]
 SYNC_SLOT_INDEX = [slot_num - 1 for slot_num in SYNC_STAGE_ORDER]
 SYNC_ANCHOR_COUNT = 20
@@ -71,6 +76,8 @@ class StagePlan:
     stone_pt: int
     feasible_count: int
     mana_blocked: int
+    ore: Counter = field(default_factory=Counter)
+    unavailable: Counter = field(default_factory=Counter)
 
 
 @dataclass
@@ -89,6 +96,7 @@ class CandidateGroup:
 
 
 class SyncGrowthController(UnitController):
+    _free_slots = frozenset()
 
     def _promotion_value(self, promotion_level) -> int:
         return int(promotion_level.value if hasattr(promotion_level, "value") else promotion_level)
@@ -210,7 +218,7 @@ class SyncGrowthController(UnitController):
         stage = 0
         for slot_num in SYNC_STAGE_ORDER:
             equip_id = int(getattr(db.unit_promotion[unit_id][rank], f"equip_slot_{slot_num}"))
-            if equip_id == 999999:
+            if equip_id in (0, 999999):
                 break
             stage += 1
         return stage
@@ -297,26 +305,24 @@ class SyncGrowthController(UnitController):
         actual = actual if actual is not None else self._build_actual_snapshot(unit_id)
         actual_state = actual_state if actual_state is not None else self._snapshot_state(unit_id, actual)
         if self._state_ge(actual_state, baseline):
-            return actual
+            # Cost simulation mutates slots, including those of rejected candidates.
+            return UnitSnapshot(actual.rank, [replace(slot) for slot in actual.slots])
         return self._build_target_snapshot(unit_id, baseline)
 
     def _latest_demand(self, target_equips: Counter) -> Counter:
-        ret: Counter = Counter()
-        for equip_item, equip_cnt in target_equips.items():
-            materials = [
-                (item, cnt)
-                for item, cnt in db.equip_craft.get(equip_item, [])
-                if cnt > 0 and item[0] == eInventoryType.Equip
-            ]
-            if not materials:
-                ret[equip_item] += equip_cnt
-                continue
+        # Same recursive recipe as UnitController.unit_equip_slot, including old parts.
+        return db.craft_equip(target_equips)[0]
 
-            top_promotion = max(db.get_equip_promotion(item[1]) for item, _ in materials)
-            for item, cnt in materials:
-                if db.get_equip_promotion(item[1]) == top_promotion:
-                    ret[item] += cnt * equip_cnt
-        return ret
+    def _ore_cost(self, shortage: Counter) -> Counter:
+        return db.get_raw_ore_of_equip(shortage) if shortage and self.use_raw_ore else shortage.copy()
+
+    def _unavailable(self, shortage: Counter, stock: Counter) -> Counter:
+        missing = Counter()
+        for token, need in self._ore_cost(shortage).items():
+            available = 0 if token in shortage else stock[token]
+            if need > available:
+                missing[token] = need - available
+        return missing
 
     def _latest_shortage(self, demand: Counter, remaining: Counter) -> Counter:
         return Counter({
@@ -335,7 +341,7 @@ class SyncGrowthController(UnitController):
         actual_state: RankStage | None = None,
     ) -> StepCost:
         snapshot = self._effective_snapshot(unit_id, current, actual, actual_state)
-        state = actual_state if snapshot is actual and actual_state is not None else self._snapshot_state(unit_id, snapshot)
+        state = self._snapshot_state(unit_id, snapshot)
         if self._state_ge(state, target):
             return StepCost(unit_id, target, Counter(), Counter(), 0, 0)
 
@@ -356,14 +362,16 @@ class SyncGrowthController(UnitController):
             slot_idx = SYNC_SLOT_INDEX[now.stage]
             slot_num = slot_idx + 1
             equip_id = int(getattr(db.unit_promotion[unit_id][now.rank], f"equip_slot_{slot_num}"))
-            if equip_id == 999999:
+            if equip_id in (0, 999999):
                 raise AbortError(f"{db.get_unit_name(unit_id)} 在 {self._format_state(now)} 的 {slot_num} 号位没有装备数据")
 
             slot = snapshot.slots[slot_idx]
             if not slot.is_slot or slot.id != equip_id:
-                target_equips[(eInventoryType.Equip, equip_id)] += 1
-                _, craft_mana = db.craft_equip(Counter({(eInventoryType.Equip, equip_id): 1}))
-                mana += craft_mana
+                # The synchronizer may already allow wearing without free enhancement.
+                if (now.rank, slot_num) not in self._free_slots:
+                    target_equips[(eInventoryType.Equip, equip_id)] += 1
+                    _, craft_mana = db.craft_equip(Counter({(eInventoryType.Equip, equip_id): 1}))
+                    mana += craft_mana
                 slot.id = equip_id
                 slot.is_slot = True
                 slot.enhancement_level = 0
@@ -420,6 +428,7 @@ class SyncGrowthController(UnitController):
 
             priced_candidates.sort(
                 key=lambda cost: (
+                    bool(self._unavailable(cost.latest_shortage, stage_remaining)),
                     cost.latest_shortage_total,
                     cost.latest_demand_total,
                     cost.latest_type_count,
@@ -429,28 +438,16 @@ class SyncGrowthController(UnitController):
             )
             priced = priced_candidates[0]
             selected.append(priced)
-            stage_remaining -= priced.latest_demand
+            for token, count in (priced.latest_demand + self._ore_cost(priced.latest_shortage)).items():
+                stage_remaining[token] = max(0, stage_remaining[token] - count)
             stage_remaining_mana -= priced.mana
             candidates = [cost for cost in candidates if cost.unit_id != priced.unit_id]
 
         return selected
 
     def _candidate_stage_groups(self, costs: List[StepCost], demand: Counter, inventory: Counter) -> List[CandidateGroup]:
-        if not demand:
-            return []
-
-        items = []
-        seen = set()
-        for cost in costs:
-            for item in cost.latest_demand:
-                if item not in seen:
-                    seen.add(item)
-                    items.append(item)
-
-        if not items:
-            return []
-
-        return [CandidateGroup(items, sum(demand.values()), inventory.copy())]
+        return [CandidateGroup([item], count, Counter({item: inventory[item]}))
+                for item, count in demand.items() if count > 0]
 
     def _plan_steps(self, start: RankStage, target: RankStage) -> List[StagePlan]:
         remaining = Counter({
@@ -459,6 +456,9 @@ class SyncGrowthController(UnitController):
         })
         if None in remaining.values():
             raise AbortError("库存数据异常")
+        limit = self.client.data.get_synchro_parameter()
+        self._free_slots = {(limit.promotion_level, i) for i in SYNC_STAGE_ORDER
+                            if getattr(limit, f'equipment_{i}', None) is not None}
         remaining_mana = self.client.data.get_mana(include_bank=True)
         steps: List[StagePlan] = []
         current = start
@@ -499,14 +499,15 @@ class SyncGrowthController(UnitController):
             stage_mana = 0
             stage_stone_pt = 0
             stage_remaining = remaining.copy()
-            stage_remaining_mana = remaining_mana
             for cost in selected:
                 stage_consumption += cost.latest_demand
                 stage_shortage += cost.latest_shortage
                 stage_mana += cost.mana
                 stage_stone_pt += cost.stone_pt
                 stage_remaining -= cost.latest_demand
-                stage_remaining_mana -= cost.mana
+            ore = self._ore_cost(stage_shortage)
+            unavailable = ore - stage_remaining
+            stage_remaining -= ore
 
             candidate_groups = self._candidate_stage_groups(feasible, stage_consumption, remaining)
 
@@ -520,12 +521,14 @@ class SyncGrowthController(UnitController):
                 stone_pt=stage_stone_pt,
                 feasible_count=len(feasible),
                 mana_blocked=mana_blocked,
+                ore=ore if self.use_raw_ore else Counter(),
+                unavailable=unavailable,
             ))
 
             if len(selected) < SYNC_ANCHOR_COUNT:
                 break
             remaining = stage_remaining
-            remaining_mana = stage_remaining_mana
+            remaining_mana -= stage_mana
             current = step_target
 
         return steps
@@ -559,11 +562,11 @@ class SyncGrowthController(UnitController):
                 await self._sync_level_and_skills(self.unit_id, free_only)
                 return
 
+            if free_only and current.rank < target.rank:
+                await self.client.unit_free_promotion(self.unit.id, target.rank)
+                continue
             if current.rank < target.rank and current.stage >= self._global_stage_cap(current.rank):
-                if free_only:
-                    await self.client.unit_free_promotion(self.unit.id, current.rank + 1)
-                else:
-                    await self.unit_promotion_up_aware(current.rank + 1)
+                await self.unit_promotion_up_aware(current.rank + 1)
                 continue
 
             slot_idx = SYNC_SLOT_INDEX[current.stage]
@@ -596,6 +599,10 @@ class SyncGrowthController(UnitController):
                 detail = self._format_counter_detail(step.latest_consumption, step.latest_shortage)
                 self._log(f"推荐锚点碎片消耗（缺口）：{detail}")
 
+            if step.ore:
+                self._log('预计原矿/不可替代材料（缺口）：' + self._format_counter_detail(step.ore, step.unavailable))
+            if step.unavailable:
+                self._warn('本阶段缺少材料，执行将在阶段前停止，请先补装')
             if step.selected:
                 names = "，".join(db.get_unit_name(cost.unit_id) for cost in step.selected)
                 self._log(f"锚点角色：{names}")
@@ -610,6 +617,7 @@ class SyncGrowthController(UnitController):
 @name("同步器练度")
 @UnitListConfig(SYNC_EXCLUDE_UNITS_CONFIG, "排除角色")
 @booltype("sync_growth_do_execute", "执行", False)
+@booltype("sync_growth_use_raw_ore", "允许用原矿补缺", True)
 @default(False)
 class sync_growth(UnitBatchLog, SyncGrowthController):
 
@@ -648,8 +656,14 @@ class sync_growth(UnitBatchLog, SyncGrowthController):
 
     async def _execute_steps(self, steps: List[StagePlan]):
         for step in steps:
-            if len(step.selected) < SYNC_ANCHOR_COUNT:
+            if len(step.selected) < SYNC_ANCHOR_COUNT or getattr(step, 'unavailable', None):
                 break
+            if isinstance(step, StagePlan):
+                stock = Counter({k: v for k, v in self.client.data.inventory.items() if v})
+                gap = step.latest_consumption - stock
+                if gap - step.latest_shortage or self._unavailable(gap, stock - step.latest_consumption):
+                    self._warn('装备库存变化，停止推进，请重新规划')
+                    break
             sync_state = self._current_sync_state()
 
             async def advance(start=sync_state, target=step.target):
@@ -669,6 +683,7 @@ class sync_growth(UnitBatchLog, SyncGrowthController):
 
     async def do_task(self, client: pcrclient):
         self.client = client
+        self.use_raw_ore = self.get_config('sync_growth_use_raw_ore')
         start = self._current_sync_state()
         target = self._auto_target_state()
         steps = self._plan_steps(start, target)
@@ -701,6 +716,10 @@ class SyncGrowthPlanner(SyncGrowthController):
 
     def __init__(self, client: pcrclient):
         self.client = client
+        self.excluded = set()
+
+    def _exclude_unit_ids(self):
+        return self.excluded
 
 
 def build_sync_growth_plan(client: pcrclient) -> Tuple[RankStage, RankStage, List[StagePlan]]:

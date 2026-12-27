@@ -11,7 +11,7 @@ from ...core.pcrclient import pcrclient
 from ...model.error import *
 from ...db.database import db
 from ...model.enums import *
-from .sync_growth import build_sync_growth_plan
+from .sync_growth import SYNC_ANCHOR_COUNT, SYNC_EXCLUDE_UNITS_CONFIG, SyncGrowthPlanner
 
 class shop_buyer(Module):
     def _get_count(self, name: str, key: str) -> int:
@@ -180,22 +180,76 @@ class SyncGrowthEquipGroup:
     target_count: int
 
 
+def next_rank_piece(ranks, rank, slot):
+    """Prefer released rows. Infer only already craftable old pieces, never a new ID."""
+    def equip(r, s):
+        return getattr(ranks.get(r), f'equip_slot_{s}', 0) or 0
+
+    known = equip(rank + 1, slot)
+    if known not in (0, 999999):
+        return known, False
+    # Accept a carry-over only if the same character did it twice in succession.
+    for source in (slot - 1, 2, 5, 3):
+        candidate = equip(rank, source)
+        if candidate in (0, 999999) or candidate not in db.equip_data:
+            continue
+        if all(equip(r, slot) not in (0, 999999) and equip(r, slot) == equip(r - 1, source)
+               for r in (rank, rank - 1)):
+            return candidate, True
+    return None, False
+
+
+def next_rank_demand(unit_ids, rank, stock):
+    demand = Counter()
+    inferred = Counter()
+    for slot in (6, 4):
+        candidates = []
+        for uid in unit_ids:
+            equip, prediction = next_rank_piece(db.unit_promotion.get(uid, {}), rank, slot)
+            if not equip or equip not in db.equip_data:
+                continue
+            recipe, _ = db.craft_equip(Counter({(eInventoryType.Equip, equip): 1}))
+            if recipe and all(db.is_equip(token) for token in recipe):
+                candidates.append((uid, recipe, prediction))
+        if len(candidates) < SYNC_ANCHOR_COUNT:
+            continue
+        for _ in range(SYNC_ANCHOR_COUNT):
+            def priority(option):
+                uid, parts, prediction = option
+                return (prediction, sum(max(0, n - stock[t]) for t, n in parts.items()), uid)
+            best = min(candidates, key=priority)
+            candidates.remove(best)
+            _, recipe, prediction = best
+            demand += recipe
+            if prediction:
+                inferred += recipe
+            stock -= recipe
+    return demand, inferred
+
+
 class sync_growth_shop_buyer(shop_buyer):
+    daily_limit = 0
+    include_future = False
     def _unit_memory_count(self):
         return -999999
 
     def _get_sync_growth_equip_targets(self, client: pcrclient) -> List[SyncGrowthEquipGroup]:
-        _, _, steps = build_sync_growth_plan(client)
-        demand_groups = Counter()
-        for step in steps:
-            for group in step.candidate_groups:
-                if group.demand > 0:
-                    demand_groups[tuple(sorted(group.items))] += group.demand
-
-        return [
-            SyncGrowthEquipGroup(items, target_count)
-            for items, target_count in demand_groups.items()
-        ]
+        planner = SyncGrowthPlanner(client)
+        excluded = {int(uid) for uid in self._get_raw_config(SYNC_EXCLUDE_UNITS_CONFIG, []) or []}
+        planner.use_raw_ore = self._get_raw_config('sync_growth_use_raw_ore', True)
+        planner.excluded = excluded
+        start = planner._current_sync_state()
+        target = planner._auto_target_state()
+        demand = Counter()
+        for step in planner._plan_steps(start, target):
+            demand += step.latest_consumption
+        if self.include_future:
+            stock = Counter({token: n for token, n in client.data.inventory.items() if n}) - demand
+            future, predicted = next_rank_demand(planner._candidate_unit_ids(), target.rank, stock)
+            demand += future
+            self._log(f'R{target.rank + 1} 右下/右中备装：数据库{sum((future - predicted).values())}片，历史预测{sum(predicted.values())}片')
+        return [SyncGrowthEquipGroup((token,), count) for token, count in demand.items()
+                if db.is_equip(token) and not db.is_equip_raw_ore(token)]
 
     def _get_group_inventory(self, client: pcrclient, group: SyncGrowthEquipGroup) -> int:
         return sum(client.data.get_inventory(item) for item in group.items)
@@ -219,6 +273,14 @@ class sync_growth_shop_buyer(shop_buyer):
         lmt = self.coin_limit()
         reset_cnt = self.reset_count()
 
+        budget = self.daily_limit
+        if budget:
+            day = db.get_today_start_time().date().isoformat()
+            record = self.find_cache('daily_packs') or {}
+            used = record.get('packs', 0) if record.get('day') == day else 0
+            budget -= used
+            if budget <= 0:
+                raise SkipError('今天的备装额度已用完')
         shop_content = await self._get_shop(client)
 
         prev = client.data.get_shop_gold(shop_content.system_id)
@@ -234,12 +296,16 @@ class sync_growth_shop_buyer(shop_buyer):
 
             gaps = [group.target_count - self._get_group_inventory(client, group) for group in equip_groups]
             target = []
+            available = gold - lmt
             for item in shop_content.item_list:
+                if budget and len(target) >= budget:
+                    break
                 token = (item.type, item.item_id)
                 if item.sold or not db.is_equip(token):
                     continue
                 matching = [i for i, group in enumerate(equip_groups) if token in group.items and gaps[i] > 0]
-                if matching:
+                if matching and item.price and 0 < (item.price.currency_num or 0) <= available:
+                    available -= item.price.currency_num
                     target.append((item.slot_id, item.price.currency_num))
                     for index in matching:
                         gaps[index] -= item.num or 1
@@ -254,11 +320,10 @@ class sync_growth_shop_buyer(shop_buyer):
             slots_to_buy = [item[0] for item in target]
             cost_gold = sum(item[1] for item in target)
 
-            if cost_gold > gold:
-                self._log(f"商店货币{gold}不足购买需求的{cost_gold}，停止购买")
-                break
-
             if slots_to_buy:
+                if budget:
+                    # Reserve before the request: an ambiguous timeout must not double-spend.
+                    self.save_cache('daily_packs', {'day': day, 'packs': used + len(slots_to_buy)})
                 res = await client.shop_buy_item(shop_content.system_id, slots_to_buy)
                 gold -= cost_gold
                 result.extend(res.purchase_list)
@@ -266,16 +331,16 @@ class sync_growth_shop_buyer(shop_buyer):
                     self._log('同步器装备已补齐，停止重置')
                     break
 
-            if shop_content.reset_count >= reset_cnt:
-                self._log(f"商店已重置{shop_content.reset_count}次，停止购买")
+            if budget or shop_content.reset_count >= reset_cnt:
                 break
-
-            if gold < shop_content.reset_cost:
-                self._log(f"商店货币{gold}不足重置{shop_content.reset_cost}，停止购买")
+            if gold - lmt < shop_content.reset_cost:
+                self._log('重置将低于货币保留量，停止购买')
                 break
-
+            old_count = shop_content.reset_count
             await client.shop_reset(shop_content.system_id)
             shop_content = await self._get_shop(client)
+            if shop_content.reset_count <= old_count:
+                raise AbortError('重置次数未变化，停止购买')
 
         cost_gold = prev - client.data.get_shop_gold(shop_content.system_id)
         if cost_gold == 0:
@@ -286,10 +351,26 @@ class sync_growth_shop_buyer(shop_buyer):
             self._log(msg)
 
 
+@name('同步器每日备装')
+@description('默认关闭。先补当前锚点缺口，再备下个Rank右下、右中老件；缺数据按连续两阶规律预测。每日限购，不重置。')
+@inttype('sync_stock_packs', '每日最多购买组数', 2, list(range(1, 11)))
+@singlechoice('sync_stock_keep', '地下城币保留', 10000, [0, 10000, 50000, 100000, 200000])
+@default(False)
+class sync_growth_stock(sync_growth_shop_buyer):
+    include_future = True
+
+    @property
+    def daily_limit(self): return self.get_config('sync_stock_packs')
+    def coin_limit(self): return self.get_config('sync_stock_keep')
+    def system_id(self): return eSystemId.EXPEDITION_SHOP
+    def reset_count(self): return 0
+    def buy_kind(self): return ['装备']
+
+
 @singlechoice('sync_growth_underground_shop_buy_coin_limit', "货币阈值", 10000, [0, 10000, 50000, 100000, 200000])
 @inttype('sync_growth_underground_shop_reset_count', "重置次数(<=200)", 0, [i for i in range(201)])
 @name('同步器地下城购装')
-@description('按同步器满强化规划购买地下城商店装备，只在需要新拉角色时手动执行')
+@description('手动突击：按当前可达终点的真实分件缺口购买，保留地下城币，按上限重置；不买预测件')
 @default(False)
 class sync_growth_underground_shop(sync_growth_shop_buyer):
     def coin_limit(self) -> int: return self.get_config('sync_growth_underground_shop_buy_coin_limit')
