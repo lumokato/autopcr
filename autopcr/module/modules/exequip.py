@@ -1,4 +1,5 @@
 from ...util.linq import flow
+from ...util.ex_equip_match import matches_ex_equip
 from ...util.ilp_solver import ex_equip_power_max_cost_flow
 from ...model.common import ExtraEquipChangeSlot, ExtraEquipChangeUnit, InventoryInfoPost, AlcesSubStatusResult, ExtraEquipSubStatus
 from ..modulebase import *
@@ -572,6 +573,12 @@ class ex_equip_state(Module):
                 if target_serial_id and target_serial_id not in client.data.ex_equips:
                     skipped_missing.append(target_serial_id)
                     continue
+                if target_serial_id:
+                    target = client.data.ex_equips[target_serial_id]
+                    slots = db.unit_ex_equipment_slot.get(int(unit_id))
+                    category = getattr(slots, f'slot_category_{slot_no}', None)
+                    if not matches_ex_equip(db, int(unit_id), category, db.ex_equipment_data.get(target.ex_equipment_id)):
+                        raise AbortError('保存的EX装备与当前角色或槽位不匹配，未执行恢复')
                 if target_serial_id and target_serial_id in current_position:
                     occupy_unit_id, occupy_slot = current_position[target_serial_id]
                     if occupy_unit_id != int(unit_id) or occupy_slot != slot_no:
@@ -722,7 +729,7 @@ class ex_equip_power_maximun(Module):
             for ex in available_equips:
                 ex_id = ex.ex_equipment_id
                 ex_data = db.ex_equipment_data[ex_id]
-                if ex_data.category != ex_category:
+                if not matches_ex_equip(db, unit_id, ex_category, ex_data):
                     continue
 
                 star = db.get_ex_equip_star_from_pt(ex_id, ex.enhancement_pt)
@@ -757,7 +764,7 @@ class ex_equip_power_maximun(Module):
             if db.get_ex_equip_rarity(ex.ex_equipment_id) == 5:
                 edges.append((f"r{ex.serial_id}", ed, 1, 0))
 
-        if edges:
+        if slot_choice_assignment:
             min_cost, strategy = ex_equip_power_max_cost_flow(edges, st, ed)
         elif fixed_assignments:
             min_cost, strategy = 0, []
@@ -849,7 +856,7 @@ class ex_equip_power_maximun(Module):
                 )])
 
         if do_equip:
-            self._log(f"已为{len(set(unit_id for unit_id, _ in final_assignments))}个角色装备了{len(final_assignments)}件EX装备")
+            self._log(f"已为{len(equip_by_unit)}个角色装备了{len(used_serials)}件EX装备")
         else:
             self._log(f"模拟为{len(set(unit_id for unit_id, _ in final_assignments))}个角色装备{len(final_assignments)}件EX装备")
 

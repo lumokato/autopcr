@@ -36,10 +36,16 @@ jobs:
           persist-credentials: false
       - name: Test deployment tooling and compile Python
         run: |
-          python3 -m compileall -q autopcr tests server.py
-          python3 -m venv "$RUNNER_TEMP/check-env"
-          "$RUNNER_TEMP/check-env/bin/pip" install 'pydantic>=2.11,<3'
-          "$RUNNER_TEMP/check-env/bin/python" -m unittest discover -s tests -q
+          docker run --rm -v "$PWD:/src:ro" -e PYTHONDONTWRITEBYTECODE=1 \
+            docker.m.daocloud.io/library/python:3.10-slim-bookworm@sha256:5be5aaecb962a41567bc8041f1e9e3432cb085b037fe057f9a562630b2e4b370 \
+            bash -euo pipefail -c '
+              cp -a /src /work
+              cd /work
+              python -m pip install --no-cache-dir -r requirements.txt
+              python -m pip check
+              python -m compileall -q autopcr tests server.py
+              python -m unittest discover -s tests -q
+            '
           python3 scripts/test-ci-deploy.py -q
           python3 scripts/test-ci-image.py -q
           node --test scripts/test-ci-*.mjs scripts/test-github-migration.mjs

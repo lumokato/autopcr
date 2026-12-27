@@ -190,7 +190,7 @@ class sync_growth_shop_buyer(shop_buyer):
         for step in steps:
             for group in step.candidate_groups:
                 if group.demand > 0:
-                    demand_groups[tuple(group.items)] += group.demand
+                    demand_groups[tuple(sorted(group.items))] += group.demand
 
         return [
             SyncGrowthEquipGroup(items, target_count)
@@ -232,15 +232,17 @@ class sync_growth_shop_buyer(shop_buyer):
             if gold < lmt:
                 raise SkipError(f"商店货币{gold}不足{lmt}，将不进行购买")
 
-            target = [
-                (item.slot_id, item.price.currency_num)
-                for item in shop_content.item_list
-                if not item.sold and db.is_equip((item.type, item.item_id)) and any(
-                    (item.type, item.item_id) in group.items and
-                    self._get_group_inventory(client, group) < group.target_count
-                    for group in equip_groups
-                )
-            ]
+            gaps = [group.target_count - self._get_group_inventory(client, group) for group in equip_groups]
+            target = []
+            for item in shop_content.item_list:
+                token = (item.type, item.item_id)
+                if item.sold or not db.is_equip(token):
+                    continue
+                matching = [i for i, group in enumerate(equip_groups) if token in group.items and gaps[i] > 0]
+                if matching:
+                    target.append((item.slot_id, item.price.currency_num))
+                    for index in matching:
+                        gaps[index] -= item.num or 1
 
             if len(target) == 0 and all(
                 self._get_group_inventory(client, group) >= group.target_count
@@ -260,6 +262,9 @@ class sync_growth_shop_buyer(shop_buyer):
                 res = await client.shop_buy_item(shop_content.system_id, slots_to_buy)
                 gold -= cost_gold
                 result.extend(res.purchase_list)
+                if all(self._get_group_inventory(client, group) >= group.target_count for group in equip_groups):
+                    self._log('同步器装备已补齐，停止重置')
+                    break
 
             if shop_content.reset_count >= reset_cnt:
                 self._log(f"商店已重置{shop_content.reset_count}次，停止购买")
