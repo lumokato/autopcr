@@ -12,6 +12,7 @@ from .dbmgr import dbmgr
 from .methods import *
 from .models import *
 from ..util.linq import flow
+from ..util.upgrade_cost import shop_price_tiers, unique_enhance_mana
 from queue import SimpleQueue
 from .constdata import extra_drops
 from ..core.apiclient import apiclient
@@ -825,6 +826,11 @@ class database():
                 .to_dict(lambda x: x.key, lambda x: 
                      x.to_dict(lambda x: x.enhance_level, lambda x: x))
             )
+
+    @lazy_property
+    def unique_equipment_craft_mana(self) -> Dict[int, int]:
+        with self.dbmgr.session() as session:
+            return UniqueEquipmentCraft.query(session).to_dict(lambda row: row.equip_id, lambda row: row.crafted_cost)
 
     @lazy_property
     def unique_equipment_rank_up(self) -> Dict[int, Dict[int, UniqueEquipmentRankup]]:
@@ -1942,6 +1948,13 @@ class database():
             )
 
     @lazy_property
+    def ex_equipment_restriction_units(self) -> Dict[int, set[int]]:
+        with self.dbmgr.session() as session:
+            return (ExEquipmentRestrictionUnit.query(session)
+                    .group_by(lambda row: row.restriction_id)
+                    .to_dict(lambda group: group.key, lambda group: {row.unit_id for row in group}))
+
+    @lazy_property
     def ex_equipment_data(self) -> Dict[int, ExEquipmentDatum]:
         with self.dbmgr.session() as db:
             return (
@@ -2984,25 +2997,7 @@ class database():
         return level
 
     def get_unique_equip_enhance_mana(self, equip_slot:int, st_pt: int, ed_pt: int) -> int:
-        middle = flow(self.unique_equipment_enhance_data[equip_slot].values()) \
-            .where(lambda x: st_pt <= x.total_point < ed_pt) \
-            .select(lambda x: x.needed_mana * x.needed_point) \
-            .sum()
-        prefix = flow(self.unique_equipment_enhance_data[equip_slot].values()) \
-            .where(lambda x: x.total_point < st_pt) \
-            .max(lambda x: x.total_point)
-        if prefix:
-            prefix = prefix.needed_mana * (st_pt - prefix.total_point)
-        else:
-            prefix = 0
-        suffix = flow(self.unique_equipment_enhance_data[equip_slot].values()) \
-            .where(lambda x: x.total_point >= ed_pt) \
-            .min(lambda x: x.total_point)
-        if suffix:
-            suffix = suffix.needed_mana * (suffix.total_point - ed_pt)
-        else:
-            suffix = 0
-        return prefix + middle + suffix
+        return unique_enhance_mana(self.unique_equipment_enhance_data[equip_slot].values(), st_pt, ed_pt)
 
     def get_unique_equip_pt_from_level(self, equip_slot: int, level: int) -> int:
         pt = self.unique_equipment_enhance_data[equip_slot][level].total_point if level in self.unique_equipment_enhance_data[equip_slot] else 0
@@ -3016,13 +3011,8 @@ class database():
         )
 
     def get_shop_item_buy_total_price(self, price_group_id: int, bought_cnt: int, buy_cnt: int) -> int:
-        cost = 0
-        while buy_cnt > 0:
-            info = self.get_shop_item_price_info(price_group_id, bought_cnt)
-            cnt = buy_cnt if info.buy_count_to == -1 else min(buy_cnt, info.buy_count_to - bought_cnt)
-            cost += cnt * info.count
-            buy_cnt -= cnt
-        return cost
+        tiers = shop_price_tiers(price_group_id, bought_cnt, buy_cnt, self.get_shop_item_price_info)
+        return sum(count * price for count, price in tiers)
 
     def get_shop_item_price_info(self, price_group_id: int, bought_cnt: int) -> ShopStaticPriceGroup:
         buy_cnt = bought_cnt + 1

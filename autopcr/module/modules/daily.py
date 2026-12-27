@@ -329,7 +329,9 @@ _USER_INFO_DISPLAY_ORDER = (
 
 @description('展示基本信息，固定显示玩家名、体力、等级、钻石、母猪石、全角色战力，可自定义显示其他信息')
 @name('基本信息')
+@booltype('user_info_heart_history', '记录近30天心碎收支下限', False)
 @default(True)
+@booltype('user_info_show_warnings', '汇总警告', True)
 @multichoice(
     "user_info_display", "显示信息",
     ['心碎', '星幽碎片', '炼金点数', '香水'],
@@ -444,7 +446,41 @@ class user_info(Module):
             f"等级{level} 钻石{format_number(jewel)}"
         )
         self._log_optional_info(optional_info, pig)
+        if self.get_config('user_info_heart_history'):
+            day = db.get_today_start_time().date().toordinal()
+            total = data.get_inventory(db.xinsui) + 10 * data.get_inventory(db.heart)
+            history = heart_history(self.find_cache('heart_history') or [], day, total)
+            self.save_cache('heart_history', history)
+            income = sum(row[2] for row in history)
+            expense = sum(row[3] for row in history)
+            self._log(f'心碎近30天采样{len(history)}/30天（大心按10折算）：'
+                      f'区间入账≥{income}，消耗≥{expense}，首末净增{income - expense:+}；同段收支可能抵消')
 
         self._log(f"全角色战力：{format_number(total_power)}")
         self._log(f"已氪体数：{data.recover_stamina_exec_count}")
         self._log(f"清日常时间：{now}")
+        if self.get_config('user_info_show_warnings'):
+            warnings = self._parent.daily_warnings
+            if warnings:
+                self._log('本次警告和中止提示：')
+                for module_name, message in warnings:
+                    self._log(f"{module_name}：{message}")
+
+
+def heart_history(history, day, total):
+    """Rows: day, closing stock, observed inflow/outflow, opening stock.
+    Drop the interval leading *into* the oldest retained day, not its internal deltas.
+    """
+    rows = [list(row) for row in history if day - 30 < row[0] <= day]
+    if rows:
+        first = rows[0]
+        first[2] -= max(0, first[4] - first[5])
+        first[3] -= max(0, first[5] - first[4])
+        first[5] = first[4]
+    previous = rows[-1][1] if rows else total
+    if not rows or rows[-1][0] != day:
+        rows.append([day, total, 0, 0, total, previous])
+    rows[-1][1] = total
+    rows[-1][2] += max(0, total - previous)
+    rows[-1][3] += max(0, previous - total)
+    return rows
