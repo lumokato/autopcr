@@ -50,6 +50,8 @@ class ExEquipPowerCalculator:
     def __init__(self, client):
         self.client = client
         self.coeff = db.unit_status_coefficient[1]
+        self._base = {}
+        self._stories = set(client.data.read_story_ids)
         self._attr_mapping = [
             ('hp', 'max_hp'), ('atk', 'max_atk'), ('def_', 'max_def'), 
             ('magic_str', 'max_magic_str'), ('magic_def', 'max_magic_def'), 
@@ -72,8 +74,15 @@ class ExEquipPowerCalculator:
         Returns:
             战力提升值
         """
-        frac = 0 if level <= 0 else (1.0 if level >= 5 else level / 5.0)
-        return self.calculate_power_increase_at_fraction(unit_id, slot_index, ex_id, frac)
+        return self.power(unit_id, db.ex_equipment_data[ex_id].get_unit_attribute(level))
+
+    def power(self, unit_id, attr):
+        if unit_id not in self._base:
+            data = self.client.data
+            self._base[unit_id] = db.calc_unit_attribute(
+                data.unit[unit_id], self._stories, data.ex_equips, exclude_ex_equip=True)
+        bonus = self._base[unit_id].ex_equipment_mul(attr).ceil()
+        return int(bonus.get_power(self.coeff) + 0.5)
     
     def calculate_power_increase_at_current_state(self, unit_id: int, slot_index: int, ex_id: int, enhancement_pt: int, rank: int) -> int:
         unit = self.client.data.unit[unit_id]
@@ -480,12 +489,6 @@ class ExEquipRecommender:
         total_best_power_increase = 0
         
         for unit_id in self.client.data.unit:
-            unit = self.client.data.unit[unit_id]
-            try:
-                if int(unit.promotion_level) <= 1:
-                    continue
-            except Exception:
-                pass
             # 计算每个槽位的最佳EX装备（只处理普通EX槽位1-3）
             for slot in range(3):
                 slot_index = slot + 1
@@ -543,22 +546,20 @@ class ExEquipRecommender:
             )
         )
 
-        # 全类型最优仅用于展示/粉装覆盖判断；金装需求本身仍按金装内部最优计算
-        max_power = equip_powers_5rank2[0][1]
-        chosen_best = equip_powers_5rank2[0][0]
-        gold_like_powers = [
-            (ex_id, power) for ex_id, power in equip_powers_5rank2
-            if db.get_ex_equip_rarity(ex_id) == ExEquipConstants.RARITY_GOLD
-        ]
-        gold_best_power = gold_like_powers[0][1]
-        best_equips = [(ex_id, power) for ex_id, power in gold_like_powers if power == gold_best_power]
+        # 同战力会战装可保留，但不抵扣普通金的全员需求。
+        gold_like_powers = equip_powers_5rank2
+        ordinary = [(i, p) for i, p in gold_like_powers
+                    if not db.is_clan_ex_equip((eInventoryType.ExtraEquip, i))]
+        gold_best_power = (ordinary or gold_like_powers)[0][1]
+        best_equips = [(i, p) for i, p in gold_like_powers if p == gold_best_power]
 
         # 计算最佳装备在不同强化等级的战力
-        best_power_5rank2 = max_power
+        chosen_best = best_equips[0][0]
+        best_power_5rank2 = gold_best_power
         # 4强/rank1满强：level=4, 对应frac=0.8
-        best_power_4rank1 = int(self.calculator.calculate_power_increase_at_fraction(unit_id, slot_index, chosen_best, 0.8))
+        best_power_4rank1 = self.calculator.calculate_power_increase_at_level(unit_id, slot_index, chosen_best, 4)
         # 3强/rank0满强：level=3, 对应frac=0.6
-        best_power_3rank0 = int(self.calculator.calculate_power_increase_at_fraction(unit_id, slot_index, chosen_best, 0.6))
+        best_power_3rank0 = self.calculator.calculate_power_increase_at_level(unit_id, slot_index, chosen_best, 3)
 
         # 计算替代装备
         alt_level1 = []  # 1级替代：满强非最佳 > 4强最佳

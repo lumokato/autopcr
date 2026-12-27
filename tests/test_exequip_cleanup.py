@@ -174,6 +174,17 @@ class ExEquipShopBuyTest(unittest.IsolatedAsyncioTestCase):
             200,
         )
 
+    async def test_preview_respects_month_and_wallet_without_writing(self):
+        client = self.client(self.shop_item(purchase_count=1), [150])
+        result = await cleanup_module._buy_planned_normal_best_ex_equips(
+            client, [self.planned_buy()], preview=True)
+        client.shop_buy_bulk.assert_not_awaited()
+        self.assertEqual(result['items'][0]['buy_count'], 1)
+        self.assertIn('仅购买1/2', result['skipped'][0])
+        item = self.shop_item(purchase_count=3)
+        item.is_unlimited_stock = True
+        self.assertEqual(cleanup_module._shop_item_remaining_count(item), 0)
+
     async def test_buys_affordable_partial_count_and_reports_remainder(self):
         client = self.client(
             self.shop_item(price=100),
@@ -284,7 +295,7 @@ class ExEquipCleanupExecutionTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(
             cleanup_module,
             "ExEquipCleanupAnalyzer",
-        ) as analyzer, patch.object(
+        ) as analyzer, patch.object(cleanup_module, '_is_force_locked', return_value=False), patch.object(
             cleanup_module,
             "_plan_missing_normal_best_ex_equip_buys",
             return_value=planned,

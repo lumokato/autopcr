@@ -101,7 +101,9 @@ def _plan_missing_normal_best_ex_equip_buys(report):
             old = planned_by_ex_id.get(row.ex_equipment_id)
             if old is None or shortage > old['shortage']:
                 planned_by_ex_id[row.ex_equipment_id] = planned
-    return sorted(planned_by_ex_id.values(), key=lambda item: (item['row'].slot_index, item['row'].category, item['row'].ex_equipment_id))
+    missing = getattr(report, 'missing', {})
+    return sorted(planned_by_ex_id.values(), key=lambda item: (
+        -missing.get(item['row'].ex_equipment_id, 0), -item['shortage'], item['row'].ex_equipment_id))
 
 
 def _log_planned_shop_buys(module: Module, planned_buys):
@@ -135,13 +137,10 @@ def _shop_item_remaining_count(item) -> int:
     if item.sold:
         return 0
     purchased = _shop_item_purchase_count(item)
-    if item.is_unlimited_stock:
-        remaining = EX_EQUIP_SHOP_MONTHLY_LIMIT
-    elif item.stock_count is not None:
-        remaining = max(0, item.stock_count - purchased)
-    else:
-        remaining = max(0, EX_EQUIP_SHOP_MONTHLY_LIMIT - purchased)
-    return remaining
+    limit = EX_EQUIP_SHOP_MONTHLY_LIMIT
+    if not item.is_unlimited_stock and item.stock_count is not None:
+        limit = min(limit, item.stock_count)
+    return max(0, limit - purchased)
 
 
 def _shop_item_buy_cost(item, buy_count: int) -> int:
@@ -166,7 +165,7 @@ def _affordable_shop_item_count(item, wanted_count: int, currency: int):
     return 0, 0
 
 
-async def _buy_planned_normal_best_ex_equips(client: pcrclient, planned_buys):
+async def _buy_planned_normal_best_ex_equips(client: pcrclient, planned_buys, *, preview=False):
     result = _empty_ex_equip_shop_buy_result()
     if not planned_buys:
         return result
@@ -223,6 +222,10 @@ async def _buy_planned_normal_best_ex_equips(client: pcrclient, planned_buys):
                 )
 
         if not selected:
+            continue
+        if preview:
+            result['cost_by_shop'][shop_id] = estimated_cost
+            result['items'].extend(selected_items)
             continue
         currency_before = client.data.get_shop_gold(shop_id)
         await client.shop_buy_bulk(shop_id, selected)
@@ -360,7 +363,7 @@ async def _enhance_to_target(client: pcrclient, ex_id: int, target_full: int, en
 
 async def _recycle_excess(client: pcrclient, ex_id: int, keep_total: int):
     rarity = db.get_ex_equip_rarity(ex_id)
-    if rarity in (4, 5):
+    if rarity != 3:
         return 0
     equipped_slots = _equipped_ex_slots(client)
     blocked_consume_serials = set(equipped_slots) | _restricted_ex_serials(client)
@@ -435,13 +438,13 @@ def _build_detail_rows(report, planned_buy_counts=None):
 
 
 @booltype('ex_equip_cleanup_execute_apply', '执行清理', False)
-@booltype('ex_equip_cleanup_execute_prepare', '首次执行前解锁并脱装', True)
+@booltype('ex_equip_cleanup_execute_prepare', '执行前解锁并脱装（含会战栏）', False)
 @inttype('ex_equip_cleanup_normal_floor_total', '普通最低保留总数', 5, list(range(0, 51)))
 @inttype('ex_equip_cleanup_clan_floor_total', '会战最低保留总数', 10, list(range(0, 51)))
 @singlechoice('ex_equip_cleanup_enhance_mode', '强化模式', '强化一半', ['不强化', '强化一半', '全强化'])
 @inttype('ex_equip_cleanup_clan_full_cap', '会战最多强化数', 20, list(range(0, 51)))
 @booltype('ex_equip_cleanup_buy_missing_normal_best', '购买缺口普通最优装', False)
-@description('执行 EX 装清理：按照战力最优原则，先购买缺口普通最优金装，再尝试解锁可编辑金/粉装，按目标合成/强化、分解溢出金装；关闭执行清理时仅预览购买计划并在表格现状中标记(+3)')
+@description('按全员同时配齐普通最优金装核算，粉彩按属性和现有战力替代。默认只预览，勾选购买时按本月余量及币量计算；执行时保护最优款及备用，不自动解锁脱装。')
 @name('EX装清理')
 @default(True)
 class ex_equip_cleanup_execute(Module):
@@ -455,6 +458,17 @@ class ex_equip_cleanup_execute(Module):
         buy_missing_normal_best = self.get_config('ex_equip_cleanup_buy_missing_normal_best')
         analyzer = ExEquipCleanupAnalyzer(client, getattr(self._parent, 'alias', 'unknown'), normal_floor_total=normal_floor, clan_floor_total=clan_floor, enhance_mode=enhance_mode, clan_full_cap=clan_full_cap)
         before = analyzer.analyze()
+        summary = getattr(before, 'summary', {})
+        if 'slots' in summary:
+            gap = sum(before.missing.values())
+            self._log(f"普通最优金装（含适配粉彩，不计备用，理论可重排）：{summary['current']}/{summary['slots']}槽达标，"
+                      f"使用会战装{summary['clan']}槽，重排可补{summary['ready'] - summary['current']}槽，"
+                      f"合成强化可补{summary['slots'] - summary['ready'] - gap}槽，仍缺{gap}件")
+            for i, count in before.missing.most_common():
+                if i:
+                    self._log(f'{db.get_ex_equip_name(i)}缺{count}件，折合需补{before.copies[i]}份零阶')
+                else:
+                    self._warn(f'无匹配普通金装{count}槽，不能按普通库存补齐')
 
         unlocked = []
         unlock_skipped = []
@@ -470,7 +484,17 @@ class ex_equip_cleanup_execute(Module):
         shop_buy_result = _empty_ex_equip_shop_buy_result()
         execution_report = before
 
+        if not do_apply and buy_missing_normal_best:
+            preview = await _buy_planned_normal_best_ex_equips(client, planned_buys, preview=True)
+            quantities = {item['row'].ex_equipment_id: item['buy_count'] for item in preview['items']}
+            planned_buys = [dict(plan, buy_count=quantities[plan['row'].ex_equipment_id])
+                            for plan in planned_buys if plan['row'].ex_equipment_id in quantities]
+            for reason in preview['skipped']:
+                self._log('本月预览：' + reason)
+
         if do_apply:
+            if do_prepare and _restricted_ex_serials(client):
+                raise AbortError('存在会战限制装备，不能执行全部解锁脱装')
             if buy_missing_normal_best:
                 shop_buy_result = await _buy_planned_normal_best_ex_equips(client, planned_buys)
                 _log_ex_equip_shop_buy_result(self, planned_buys, shop_buy_result)
@@ -486,10 +510,10 @@ class ex_equip_cleanup_execute(Module):
                 for row in slot_report.equip_reports:
                     ex_id = row.ex_equipment_id
                     rarity = db.get_ex_equip_rarity(ex_id)
-                    if rarity in (4, 5):
+                    if rarity != 3 or _is_force_locked(ex_id):
                         continue
                     keep_total = max(row.keep_target_min, clan_floor if row.is_clan_battle else normal_floor)
-                    if buy_missing_normal_best and not row.is_clan_battle and row.best_count > 0:
+                    if not row.is_clan_battle and row.best_count > 0:
                         keep_total = max(
                             keep_total,
                             row.best_count + EX_EQUIP_SHOP_SURPLUS_R2_TARGET,
@@ -497,6 +521,10 @@ class ex_equip_cleanup_execute(Module):
                     full_target = row.full_target
                     rankup_actions += await _rankup_to_target(client, ex_id, keep_total)
                     enhance_actions += await _enhance_to_target(client, ex_id, full_target, enhance_mode=enhance_mode, clan_full_cap=clan_full_cap)
+                    if not row.is_clan_battle and getattr(row, 'protected_best', False):
+                        # Do not recycle best gold even if high-grade substitutes cover all slots.
+                        processed += 1
+                        continue
                     recycle_actions += await _recycle_excess(client, ex_id, keep_total)
                     processed += 1
 
@@ -509,9 +537,8 @@ class ex_equip_cleanup_execute(Module):
                 pink_rankup += await _rankup_to_target(client, ex_id, 999999)
                 pink_enhance += await _enhance_to_target(client, ex_id, 999999, enhance_mode='全强化', clan_full_cap=clan_full_cap)
 
-        after = ExEquipCleanupAnalyzer(client, getattr(self._parent, 'alias', 'unknown'), normal_floor_total=normal_floor, clan_floor_total=clan_floor, enhance_mode=enhance_mode, clan_full_cap=clan_full_cap).analyze()
-
         if do_apply:
+            after = analyzer.analyze()
             _log_report_summary(self, before, '执行前汇总')
             _log_report_summary(self, after, '执行后汇总')
             self._log(f'解锁成功: {len(unlocked)} / 解锁跳过: {len(unlock_skipped)} / 脱下件数: {removed}')

@@ -5,6 +5,7 @@ from typing import Dict, List, Tuple
 
 from ...db.database import db
 from ...util.ex_equip_match import matches_ex_equip
+from ...util.ex_coverage import GoldStock, assign_best
 from .exequip_helpers import ExEquipConstants, ExEquipPowerCalculator, ExEquipRecommender
 
 
@@ -529,6 +530,7 @@ class ExEquipCleanupEquipReport:
     best_count: int = 0
     exclusive_units: List[str] = field(default_factory=list)
     reason_tags: List[str] = field(default_factory=list)
+    protected_best: bool = False
 
 
 @dataclass
@@ -550,6 +552,8 @@ class ExEquipCleanupReport:
     slot_reports: List[ExEquipCleanupSlotReport] = field(default_factory=list)
     non_target_summary: Dict[str, int] = field(default_factory=dict)
     action_summary: Dict[str, int] = field(default_factory=dict)
+    missing: Counter = field(default_factory=Counter)
+    copies: Counter = field(default_factory=Counter)
 
 
 class _LazyExEquipRecommender:
@@ -581,16 +585,32 @@ class ExEquipCleanupAnalyzer:
 
     def analyze(self) -> ExEquipCleanupReport:
         recommendations = self.recommender.calculate_recommendations()
-        covered_unit_slots = self._collect_pink_override_unit_slots(recommendations["unit_slot_recommendations"])
-        active_unit_slot_recommendations = filter_unit_slot_recommendations(recommendations["unit_slot_recommendations"], covered_unit_slots)
+        slots = recommendations['unit_slot_recommendations']
+        coverage, summary = self._coverage(slots)
+        active_unit_slot_recommendations = filter_unit_slot_recommendations(slots, coverage.high_slots)
         normal_demands = self._collect_normal_demands(active_unit_slot_recommendations)
         choice_clusters = self._collect_choice_clusters(active_unit_slot_recommendations)
         equip_state = self._collect_inventory_state()
         slot_reports = self._build_slot_reports(normal_demands, choice_clusters, equip_state)
+        # Never let a clan tie or a temporary high-rarity assignment shrink
+        # the ordinary retention floor. Purchases use the uncovered slots only.
+        keep = Counter(i for rec in slots.values() for i, _ in rec['best_equips'])
+        for group in slot_reports:
+            for row in group.equip_reports:
+                if row.is_clan_battle or not keep[row.ex_equipment_id]:
+                    continue
+                row.protected_best = True
+                floor = keep[row.ex_equipment_id] + 2
+                row.keep_target_min = row.keep_target_max = max(floor, row.keep_target_min)
+                row.decompose_candidate_count = 0
+                if self.enhance_mode != '不强化':
+                    row.full_target = max(row.full_target, keep[row.ex_equipment_id])
         return ExEquipCleanupReport(
             account_alias=self.account_alias,
             generated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            summary={"normal_gold_total": sum(len(v) for v in normal_demands.values())},
+            summary={**summary, 'normal_gold_total': sum(len(v) for v in normal_demands.values())},
+            missing=coverage.missing,
+            copies=coverage.copies,
             slot_reports=slot_reports,
             non_target_summary=self._build_non_target_summary(),
             action_summary=self._build_action_summary(slot_reports),
@@ -646,51 +666,43 @@ class ExEquipCleanupAnalyzer:
                     demand[key][ex_id]["shared_best"] += base + (1 if index < remainder else 0)
         return demand
 
-    def _collect_pink_override_unit_slots(self, unit_slot_recommendations: Dict) -> set[tuple[int, int]]:
-        covered: set[tuple[int, int]] = set()
-        pink_items = [
-            ex for ex in self.client.data.ex_equips.values()
-            if db.get_ex_equip_rarity(ex.ex_equipment_id) == 4 and ex.rank >= 1
-        ]
-        pink_edges: Dict[int, List[tuple[int, int]]] = defaultdict(list)
-        for serial_ex in pink_items:
-            ex_data = db.ex_equipment_data[serial_ex.ex_equipment_id]
-            slot_index = (serial_ex.ex_equipment_id // 100000) % 10
-            current_power_cache: Dict[tuple[int, int], int] = {}
-            for (unit_id, slot), recommendation in unit_slot_recommendations.items():
-                if slot != slot_index:
-                    continue
-                slot_data = db.unit_ex_equipment_slot.get(unit_id)
-                if not slot_data:
-                    continue
-                category = [slot_data.slot_category_1, slot_data.slot_category_2, slot_data.slot_category_3][slot - 1]
-                if not matches_ex_equip(db, unit_id, category, ex_data):
-                    continue
-                current_power = self.calculator.calculate_power_increase_at_current_state(
-                    unit_id,
-                    slot,
-                    serial_ex.ex_equipment_id,
-                    serial_ex.enhancement_pt,
-                    serial_ex.rank,
-                )
-                if current_power >= recommendation.get('best_power_5rank2', 0):
-                    pink_edges[serial_ex.serial_id].append((unit_id, slot))
-        matched: Dict[tuple[int, int], int] = {}
-
-        def dfs(item_id: int, seen: set[tuple[int, int]]) -> bool:
-            for unit_slot in pink_edges.get(item_id, []):
-                if unit_slot in seen:
-                    continue
-                seen.add(unit_slot)
-                if unit_slot not in matched or dfs(matched[unit_slot], seen):
-                    matched[unit_slot] = item_id
-                    return True
-            return False
-
-        for item_id in pink_edges:
-            dfs(item_id, set())
-
-        return set(matched.keys())
+    def _coverage(self, slots):
+        data = self.client.data
+        gold = defaultdict(Counter)
+        high = defaultdict(list)
+        full_serials = set()
+        for serial, ex in data.ex_equips.items():
+            i = ex.ex_equipment_id
+            info = db.ex_equipment_data[i]
+            if info.clan_battle_equip_flag:
+                continue
+            star = db.get_ex_equip_star_from_pt(i, ex.enhancement_pt)
+            if info.rarity == 3:
+                gold[i][ex.rank] += 1
+                if ex.rank >= 2 and star >= 5:
+                    gold[i]['full'] += 1
+                    full_serials.add(serial)
+            elif info.rarity in (4, 5):
+                high[info.category].append((serial, info, info.get_unit_attribute(star, ex.sub_status)))
+        stock = {i: GoldStock(v['full'], v[2], v[1], v[0]) for i, v in gold.items()}
+        choices = {}
+        current = clan = 0
+        for (uid, slot), rec in slots.items():
+            cat = getattr(db.unit_ex_equipment_slot[uid], f'slot_category_{slot}')
+            best = [i for i, _ in rec['best_equips'] if not db.ex_equipment_data[i].clan_battle_equip_flag]
+            better = [s for s, info, attr in high[cat] if matches_ex_equip(db, uid, cat, info)
+                      and self.calculator.power(uid, attr) >= rec['best_power_5rank2']]
+            choices[uid, slot] = best, better
+            equipped = data.unit[uid].ex_equip_slot or []
+            sid = equipped[slot - 1].serial_id if len(equipped) >= slot else None
+            if sid in data.ex_equips:
+                i = data.ex_equips[sid].ex_equipment_id
+                current += int(sid in better or (sid in full_serials and i in best))
+                clan += int(bool(db.ex_equipment_data[i].clan_battle_equip_flag))
+        ready = assign_best(choices, stock, full_only=True)
+        possible = assign_best(choices, stock)
+        return possible, dict(slots=len(slots), current=current, clan=clan,
+                              ready=len(slots) - sum(ready.missing.values()))
 
     def _collect_choice_clusters(self, unit_slot_recommendations: Dict) -> Dict[tuple[int, int], List[Dict]]:
         cluster_map = defaultdict(lambda: defaultdict(lambda: {'best_ids': (), 'unit_ids': []}))

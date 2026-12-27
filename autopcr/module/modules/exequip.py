@@ -636,7 +636,7 @@ class remove_cb_ex_equip(Module):
 
 @name('EX装战力最高搭配')
 @default(True)
-@description('按当前推荐逻辑执行EX装最高战力搭配。仅补空槽模式适合高频使用；重配未锁定模式会先撤下未锁定的非粉装后再重配；撤下全部模式可用于和旧算法直接对比。')
+@description('按实际战力搭配，同战力优先非会战。仅补空槽不动已穿装备；重配未锁定保留锁定件。会战限制和会战栏占用件不参与调换。')
 @booltype('ex_equip_power_maximun_do', '执行装备', False)
 @singlechoice('ex_equip_power_maximun_mode', '装备模式', '仅补空槽', ['仅补空槽', '重配未锁定', '撤下全部'])
 class ex_equip_power_maximun(Module):
@@ -644,7 +644,10 @@ class ex_equip_power_maximun(Module):
         do_equip = self.get_config('ex_equip_power_maximun_do')
         equip_mode = self.get_config('ex_equip_power_maximun_mode')
         # BIG 用于把“普通金优先”作为次级目标，不影响“总战力最大化”这一主目标。
-        BIG = 1000
+        BIG = 3 * len(client.data.unit) + 1
+        restricted = set(client.data.user_clan_battle_ex_equip_restriction or {})
+        restricted.update(s.serial_id for u in client.data.unit.values()
+                          for s in u.cb_ex_equip_slot or [] if s.serial_id)
         read_story = set(client.data.read_story_ids)
         coefficient = db.unit_status_coefficient[1]
         removable_serials = set()
@@ -666,7 +669,9 @@ class ex_equip_power_maximun(Module):
                 is_empty = ex is None
                 is_locked = bool(ex and ex.protection_flag == 2)
 
-                if equip_mode == '仅补空槽':
+                if ex and ex.serial_id in restricted:
+                    fixed_assignments[(unit_id, slot_id)] = ex
+                elif equip_mode == '仅补空槽':
                     if is_empty:
                         active_slots.append((unit_id, slot_id, ex_category))
                     elif ex:
@@ -692,7 +697,7 @@ class ex_equip_power_maximun(Module):
         available_equips = [
             ex
             for ex in client.data.ex_equips.values()
-            if ex.serial_id in removable_serials or ex.serial_id not in equipped_serials
+            if ex.serial_id not in restricted and (ex.serial_id in removable_serials or ex.serial_id not in equipped_serials)
         ]
         available_serials = {ex.serial_id for ex in available_equips}
 
@@ -797,7 +802,9 @@ class ex_equip_power_maximun(Module):
             )
         final_assignments.update(active_strategy)
 
-        self._log(f"最大战力提升：{fixed_power_total + active_power_total}")
+        clan_count = sum(db.is_clan_ex_equip((eInventoryType.ExtraEquip, i))
+                         for i, _, _ in final_assignments.values())
+        self._log(f"最大战力提升：{fixed_power_total + active_power_total}，普通栏会战装{clan_count}件")
 
         if do_equip and removable_serials:
             removed_by_unit = {}

@@ -122,6 +122,7 @@ daily_modules = ModuleList(
 
         normal_shop,
         limit_shop,
+        sync_growth_stock,
         underground_shop,
         jjc_shop,
         pjjc_shop,
@@ -227,6 +228,7 @@ shop_modules = ModuleList(
     [
         normal_shop,
         limit_shop,
+        sync_growth_stock,
         underground_shop,
         jjc_shop,
         pjjc_shop,
@@ -314,6 +316,7 @@ unit_modules = ModuleList(
         missing_unit,
         refresh_box,
         unit_promote,
+        new_unit_growth,
         sync_growth,
         sync_growth_underground_shop,
         unit_memory_buy,
@@ -328,6 +331,7 @@ growth_modules = ModuleList(
     '养成',
     'growth',
     [
+        new_unit_growth,
         sync_growth,
         sync_growth_underground_shop,
         smart_unit_enhance,
