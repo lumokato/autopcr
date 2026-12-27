@@ -122,7 +122,6 @@ daily_modules = ModuleList(
 
         normal_shop,
         limit_shop,
-        sync_growth_stock,
         underground_shop,
         jjc_shop,
         pjjc_shop,
@@ -228,7 +227,6 @@ shop_modules = ModuleList(
     [
         normal_shop,
         limit_shop,
-        sync_growth_stock,
         underground_shop,
         jjc_shop,
         pjjc_shop,

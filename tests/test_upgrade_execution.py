@@ -1,5 +1,6 @@
 import importlib
 import unittest
+from collections import Counter
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -8,10 +9,9 @@ from autopcr.module.modules.smart_unit_enhance import (
     StarExceedUnitInput, plan_star_and_exceed, smart_unit_enhance,
 )
 from autopcr.module.modules.sync_growth import RankStage, sync_growth
-from autopcr.module.modules.shop import SyncGrowthEquipGroup, sync_growth_underground_shop
+from autopcr.module.modules.shop import sync_growth_underground_shop
 
 smart = importlib.import_module('autopcr.module.modules.smart_unit_enhance')
-shop = importlib.import_module('autopcr.module.modules.shop')
 
 
 def controller(cls, **data):
@@ -68,7 +68,7 @@ class UpgradeExecutionTest(unittest.IsolatedAsyncioTestCase):
                          get_shop_gold=Mock(side_effect=[100, 100, 90]))
         obj.coin_limit = lambda: 0
         obj.reset_count = lambda: 10
-        obj._get_sync_growth_equip_targets = lambda _: [SyncGrowthEquipGroup((token,), 2)]
+        obj._sync_demand = Mock(return_value=(Counter({token: 2}), Counter({token: 2})))
         items = [NS(type=token[0], item_id=100, sold=False, slot_id=i, num=3, price=NS(currency_num=10))
                  for i in (1, 2)]
         obj._get_shop = AsyncMock(return_value=NS(system_id=1, reset_count=0, item_list=items))
@@ -81,8 +81,8 @@ class UpgradeExecutionTest(unittest.IsolatedAsyncioTestCase):
         obj.client.shop_buy_item = buy
         obj.client.shop_reset = AsyncMock()
         obj.client.serialize_reward_summary = AsyncMock(return_value='ok')
-        with patch.object(shop, 'db', NS(is_equip=lambda _: True, get_inventory_name_san=str)):
-            await obj.do_task(obj.client)
+        await obj.do_task(obj.client)
+        obj._sync_demand.assert_called_once_with(obj.client, False)
         obj.client.shop_reset.assert_not_awaited()
 
     async def test_unique_two_cannot_implicitly_craft_one(self):
