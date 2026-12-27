@@ -1,7 +1,6 @@
 from abc import abstractmethod
 from collections import Counter
-from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List
 
 from ...model.common import ShopInfo
 from ...model.custom import ItemType
@@ -51,6 +50,11 @@ class shop_buyer(Module):
                 return shop
         raise SkipError("商店未开启")
 
+    def _equip_demand_gap(self, client: pcrclient):
+        ranks = {'所有': 1, '最高': db.equip_max_rank, '次高': db.equip_max_rank - 1, '次次高': db.equip_max_rank - 2}
+        return client.data.get_equip_demand_gap(
+            like_unit_only=self.require_equip_units_fav(), start_rank=ranks[self.require_equip_units_rank()])
+
     async def do_task(self, client: pcrclient):
         lmt = self.coin_limit()
         reset_cnt = self.reset_count()
@@ -62,13 +66,7 @@ class shop_buyer(Module):
         result = []
 
         while True:
-            opt: Dict[Union[int, str], int] = {
-                '所有': 1,
-                '最高': db.equip_max_rank,
-                '次高': db.equip_max_rank - 1,
-                '次次高': db.equip_max_rank - 2,
-            }
-            equip_demand_gap = client.data.get_equip_demand_gap(like_unit_only=self.require_equip_units_fav(), start_rank=opt[self.require_equip_units_rank()])
+            equip_demand_gap = self._equip_demand_gap(client)
 
             memory_demand_gap = client.data.get_memory_demand_gap()
 
@@ -151,34 +149,6 @@ class limit_shop(shop_buyer):
     def reset_count(self) -> int: return 0
     def buy_kind(self) -> List[str]: return self.get_config('limit_shop_buy_kind')
 
-@singlechoice('underground_shop_buy_memory_count_limit', "记忆碎片盈余值", 0, [0, 10, 20, 120, 270, 9900])
-@singlechoice('underground_shop_buy_equip_count_limit', "装备盈余值", 0, [0, 20, 50, 100, 200, 500, 9900])
-@singlechoice('underground_shop_buy_coin_limit', "货币阈值", 10000, [0, 10000, 50000, 100000, 200000])
-@singlechoice("underground_shop_buy_equip_consider_unit_rank", "角色起始品级", "所有", ["所有", "最高", "次高", "次次高"])
-@booltype("underground_shop_buy_equip_consider_unit_fav", "收藏角色", False) 
-@inttype('underground_shop_reset_count', "重置次数(<=200)", 0, [i for i in range(201)])
-@multichoice("underground_shop_buy_kind", "购买种类", ['记忆碎片', '装备'], ['记忆碎片', '装备'])
-@name('地下城商店购买')
-@description('根据需求购买装备和记忆碎片，可设置需求角色的品级和收藏角色')
-@default(False)
-class underground_shop(shop_buyer):
-    def _equip_count(self):
-        return self._get_count('装备', 'underground_shop_buy_equip_count_limit')
-    def _unit_memory_count(self):
-        return self._get_count('记忆碎片', 'underground_shop_buy_memory_count_limit')
-    def coin_limit(self) -> int: return self.get_config('underground_shop_buy_coin_limit')
-    def system_id(self) -> eSystemId: return eSystemId.EXPEDITION_SHOP
-    def reset_count(self) -> int: return self.get_config('underground_shop_reset_count')
-    def buy_kind(self) -> List[str]: return self.get_config('underground_shop_buy_kind')
-    def require_equip_units_fav(self) -> bool: return self.get_config('underground_shop_buy_equip_consider_unit_fav')
-    def require_equip_units_rank(self) -> str: return self.get_config('underground_shop_buy_equip_consider_unit_rank')
-
-
-@dataclass
-class SyncGrowthEquipGroup:
-    items: Tuple[ItemType, ...]
-    target_count: int
-
 
 def next_rank_piece(ranks, rank, slot):
     """Prefer released rows. Infer only already craftable old pieces, never a new ID."""
@@ -228,12 +198,7 @@ def next_rank_demand(unit_ids, rank, stock):
 
 
 class sync_growth_shop_buyer(shop_buyer):
-    daily_limit = 0
-    include_future = False
-    def _unit_memory_count(self):
-        return -999999
-
-    def _get_sync_growth_equip_targets(self, client: pcrclient) -> List[SyncGrowthEquipGroup]:
+    def _sync_demand(self, client: pcrclient, include_future: bool) -> tuple[Counter[ItemType], Counter[ItemType]]:
         planner = SyncGrowthPlanner(client)
         excluded = {int(uid) for uid in self._get_raw_config(SYNC_EXCLUDE_UNITS_CONFIG, []) or []}
         planner.use_raw_ore = self._get_raw_config('sync_growth_use_raw_ore', True)
@@ -243,98 +208,68 @@ class sync_growth_shop_buyer(shop_buyer):
         demand = Counter()
         for step in planner._plan_steps(start, target):
             demand += step.latest_consumption
-        if self.include_future:
+        current = Counter({token: count for token, count in demand.items()
+                           if db.is_equip(token) and not db.is_equip_raw_ore(token)})
+        future = Counter()
+        if include_future:
             stock = Counter({token: n for token, n in client.data.inventory.items() if n}) - demand
             future, predicted = next_rank_demand(planner._candidate_unit_ids(), target.rank, stock)
-            demand += future
             self._log(f'R{target.rank + 1} 右下/右中备装：数据库{sum((future - predicted).values())}片，历史预测{sum(predicted.values())}片')
-        return [SyncGrowthEquipGroup((token,), count) for token, count in demand.items()
-                if db.is_equip(token) and not db.is_equip_raw_ore(token)]
+        total = current + future
+        for token, count in total.items():
+            owned = client.data.get_inventory(token)
+            if owned < count:
+                self._log(f'同步器候选购装：{db.get_inventory_name_san(token)} {owned}/{count}，缺口{count - owned}')
+        return current, total
 
-    def _get_group_inventory(self, client: pcrclient, group: SyncGrowthEquipGroup) -> int:
-        return sum(client.data.get_inventory(item) for item in group.items)
+    def _ordinary_gaps(self, client: pcrclient, shop: ShopInfo) -> Counter[ItemType]:
+        return Counter()
 
-    def _log_sync_growth_targets(self, equip_groups: List[SyncGrowthEquipGroup], client: pcrclient):
-        if not equip_groups:
-            return
-        for idx, group in enumerate(equip_groups, start=1):
-            current = self._get_group_inventory(client, group)
-            if current >= group.target_count:
-                continue
-            names = "，".join(
-                f"{db.get_inventory_name_san(item)}{client.data.get_inventory(item)}"
-                for item in group.items
-            )
-            self._log(
-                f"同步器候选购装{idx}：{names}；合计{current}/{group.target_count}，缺口{group.target_count - current}"
-            )
-
-    async def do_task(self, client: pcrclient):
+    async def _buy_sync_equipment(self, client: pcrclient, *, include_future: bool):
         lmt = self.coin_limit()
         reset_cnt = self.reset_count()
-
-        budget = self.daily_limit
-        if budget:
-            day = db.get_today_start_time().date().isoformat()
-            record = self.find_cache('daily_packs') or {}
-            used = record.get('packs', 0) if record.get('day') == day else 0
-            budget -= used
-            if budget <= 0:
-                raise SkipError('今天的备装额度已用完')
         shop_content = await self._get_shop(client)
 
         prev = client.data.get_shop_gold(shop_content.system_id)
         old_reset_cnt = shop_content.reset_count
         result = []
-        equip_groups = self._get_sync_growth_equip_targets(client)
-        self._log_sync_growth_targets(equip_groups, client)
+        current, total = self._sync_demand(client, include_future)
 
         while True:
             gold = client.data.get_shop_gold(shop_content.system_id)
             if gold < lmt:
                 raise SkipError(f"商店货币{gold}不足{lmt}，将不进行购买")
 
-            gaps = [group.target_count - self._get_group_inventory(client, group) for group in equip_groups]
-            target = []
+            stock = Counter({token: client.data.get_inventory(token) for token in total})
+            # 同一件装备可能同时满足普通需求和同步器，取较大缺口，不叠加购买。
+            gaps = (total - stock) | self._ordinary_gaps(client, shop_content)
+            urgent = current - stock
+            slots_to_buy = []
             available = gold - lmt
-            for item in shop_content.item_list:
-                if budget and len(target) >= budget:
-                    break
-                token = (item.type, item.item_id)
-                if item.sold or not db.is_equip(token):
-                    continue
-                matching = [i for i, group in enumerate(equip_groups) if token in group.items and gaps[i] > 0]
-                if matching and item.price and 0 < (item.price.currency_num or 0) <= available:
-                    available -= item.price.currency_num
-                    target.append((item.slot_id, item.price.currency_num))
-                    for index in matching:
-                        gaps[index] -= item.num or 1
-
-            if len(target) == 0 and all(
-                self._get_group_inventory(client, group) >= group.target_count
-                for group in equip_groups
-            ):
-                self._log('当前已无同步器缺口装备需求，停止购买')
-                break
-
-            slots_to_buy = [item[0] for item in target]
-            cost_gold = sum(item[1] for item in target)
+            # 同一材料可同时用于本阶和下阶。先满足本阶，再分配剩余预算。
+            for needs in (urgent, gaps):
+                for item in shop_content.item_list:
+                    token = (item.type, item.item_id)
+                    if item.sold or needs[token] <= 0 or item.slot_id in slots_to_buy or not item.price:
+                        continue
+                    price = item.price.currency_num or 0
+                    if 0 < price <= available:
+                        available -= price
+                        slots_to_buy.append(item.slot_id)
+                        urgent[token] -= item.num or 1
+                        gaps[token] -= item.num or 1
 
             if slots_to_buy:
-                if budget:
-                    # Reserve before the request: an ambiguous timeout must not double-spend.
-                    self.save_cache('daily_packs', {'day': day, 'packs': used + len(slots_to_buy)})
                 res = await client.shop_buy_item(shop_content.system_id, slots_to_buy)
-                gold -= cost_gold
                 result.extend(res.purchase_list)
-                if all(self._get_group_inventory(client, group) >= group.target_count for group in equip_groups):
-                    self._log('同步器装备已补齐，停止重置')
-                    break
 
-            if budget or shop_content.reset_count >= reset_cnt:
+            if not any(n > 0 for n in gaps.values()):
+                self._log('需求已补齐，停止重置')
                 break
-            if gold - lmt < shop_content.reset_cost:
-                self._log('重置将低于货币保留量，停止购买')
+            if shop_content.reset_count >= reset_cnt:
+                break
+            if available <= shop_content.reset_cost:
+                self._log('重置后无可用余额，停止购买')
                 break
             old_count = shop_content.reset_count
             await client.shop_reset(shop_content.system_id)
@@ -351,20 +286,53 @@ class sync_growth_shop_buyer(shop_buyer):
             self._log(msg)
 
 
-@name('同步器每日备装')
-@description('默认关闭。先补当前锚点缺口，再备下个Rank右下、右中老件；缺数据按连续两阶规律预测。每日限购，不重置。')
-@inttype('sync_stock_packs', '每日最多购买组数', 2, list(range(1, 11)))
-@singlechoice('sync_stock_keep', '地下城币保留', 10000, [0, 10000, 50000, 100000, 200000])
+@singlechoice('underground_shop_buy_memory_count_limit', "记忆碎片盈余值", 0, [0, 10, 20, 120, 270, 9900])
+@singlechoice('underground_shop_buy_equip_count_limit', "装备盈余值", 0, [0, 20, 50, 100, 200, 500, 9900])
+@singlechoice('underground_shop_buy_coin_limit', "货币阈值", 10000, [0, 10000, 50000, 100000, 200000])
+@singlechoice("underground_shop_buy_equip_consider_unit_rank", "角色起始品级", "所有", ["所有", "最高", "次高", "次次高"])
+@booltype("underground_shop_buy_equip_consider_unit_fav", "收藏角色", False)
+@inttype('underground_shop_reset_count', "重置次数(<=200)", 0, [i for i in range(201)])
+@multichoice("underground_shop_buy_kind", "购买种类", ['记忆碎片', '装备'], ['记忆碎片', '装备', '每日备装'])
+@name('地下城商店购买')
+@description('每日备装可单选或与普通购买合选：先补同步器缺口，再备下个Rank右下、右中老件。共用货币阈值和当日重置次数，0次只买当前页。')
 @default(False)
-class sync_growth_stock(sync_growth_shop_buyer):
-    include_future = True
+class underground_shop(sync_growth_shop_buyer):
+    def _equip_count(self):
+        return self._get_count('装备', 'underground_shop_buy_equip_count_limit')
+    def _unit_memory_count(self):
+        return self._get_count('记忆碎片', 'underground_shop_buy_memory_count_limit')
+    def coin_limit(self) -> int: return self.get_config('underground_shop_buy_coin_limit')
+    def system_id(self) -> eSystemId: return eSystemId.EXPEDITION_SHOP
+    def reset_count(self) -> int: return self.get_config('underground_shop_reset_count')
+    def buy_kind(self) -> List[str]: return self.get_config('underground_shop_buy_kind')
+    def require_equip_units_fav(self) -> bool: return self.get_config('underground_shop_buy_equip_consider_unit_fav')
+    def require_equip_units_rank(self) -> str: return self.get_config('underground_shop_buy_equip_consider_unit_rank')
 
-    @property
-    def daily_limit(self): return self.get_config('sync_stock_packs')
-    def coin_limit(self): return self.get_config('sync_stock_keep')
-    def system_id(self): return eSystemId.EXPEDITION_SHOP
-    def reset_count(self): return 0
-    def buy_kind(self): return ['装备']
+    def _ordinary_gaps(self, client: pcrclient, shop: ShopInfo) -> Counter[ItemType]:
+        kinds = self.buy_kind()
+        gaps = Counter()
+        if '装备' in kinds:
+            equip = self._equip_demand_gap(client)
+            surplus = self._equip_count()
+            gaps.update({token: n + surplus for token, n in equip.items()})
+            # 未持有且无角色需求的在售装备也可按盈余值购入。
+            for item in shop.item_list:
+                token = (item.type, item.item_id)
+                if db.is_equip(token):
+                    gaps.setdefault(token, surplus)
+        if '记忆碎片' in kinds:
+            memory = client.data.get_memory_demand_gap()
+            surplus = self._unit_memory_count()
+            for item in shop.item_list:
+                token = (item.type, item.item_id)
+                if not item.sold and db.is_unit_memory(token):
+                    gaps[token] = memory[token] + surplus
+        return gaps
+
+    async def do_task(self, client: pcrclient):
+        if '每日备装' not in self.buy_kind():
+            return await super().do_task(client)
+        await self._buy_sync_equipment(client, include_future=True)
 
 
 @singlechoice('sync_growth_underground_shop_buy_coin_limit', "货币阈值", 10000, [0, 10000, 50000, 100000, 200000])
@@ -373,6 +341,9 @@ class sync_growth_stock(sync_growth_shop_buyer):
 @description('手动突击：按当前可达终点的真实分件缺口购买，保留地下城币，按上限重置；不买预测件')
 @default(False)
 class sync_growth_underground_shop(sync_growth_shop_buyer):
+    async def do_task(self, client: pcrclient):
+        await self._buy_sync_equipment(client, include_future=False)
+
     def coin_limit(self) -> int: return self.get_config('sync_growth_underground_shop_buy_coin_limit')
     def system_id(self) -> eSystemId: return eSystemId.EXPEDITION_SHOP
     def reset_count(self) -> int: return self.get_config('sync_growth_underground_shop_reset_count')

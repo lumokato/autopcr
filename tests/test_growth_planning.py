@@ -1,12 +1,12 @@
 import importlib
 import unittest
 from collections import Counter
-from datetime import datetime
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
 from autopcr.model.enums import eInventoryType
 from autopcr.model.error import AbortError, SkipError
+from autopcr.module.modules import daily_modules, shop_modules
 from autopcr.module.modules.daily import heart_history
 from autopcr.util.ex_coverage import GoldStock, assign_best
 
@@ -146,24 +146,132 @@ class GrowthTest(unittest.IsolatedAsyncioTestCase):
             ranks[4] = NS(equip_slot_6=80)
             self.assertEqual(shop.next_rank_piece(ranks, 3, 6), (80, False))
 
-    async def test_daily_cap_across_runs_no_reset_and_coin_floor(self):
-        token = (eInventoryType.Equip, 10)
-        module = shop.sync_growth_stock(NS(id='fake', legacy_id=None))
-        module.get_config = {'sync_stock_packs': 1, 'sync_stock_keep': 50}.__getitem__
-        cache = {}
-        module.find_cache = cache.get
-        module.save_cache = cache.__setitem__
-        module._get_sync_growth_equip_targets = lambda _: [shop.SyncGrowthEquipGroup((token,), 10)]
-        items = [NS(type=token[0], item_id=10, slot_id=i, num=1, sold=0, price=NS(currency_num=cost))
-                 for i, cost in enumerate([51, 50, 50])]
-        module._get_shop = AsyncMock(return_value=NS(item_list=items, system_id=1, reset_count=0))
-        client = NS(data=NS(get_inventory=lambda _: 0, get_shop_gold=Mock(side_effect=[100, 100, 50])),
-                    shop_buy_item=AsyncMock(return_value=NS(purchase_list=[])), shop_reset=AsyncMock(),
-                    serialize_reward_summary=AsyncMock(return_value=''))
-        with patch.object(shop, 'db', NS(get_today_start_time=lambda: datetime(2025, 3, 1),
-                                         is_equip=lambda _: True, get_inventory_name_san=str)):
-            await module.do_task(client)
+
+class UndergroundShopTest(unittest.IsolatedAsyncioTestCase):
+    piece = (eInventoryType.Equip, 101001)
+    future = (eInventoryType.Equip, 101002)
+    memory = (eInventoryType.Item, 31001)
+
+    def setUp(self):
+        self.config = {'underground_shop_buy_kind': ['每日备装'], 'sync_stock_packs': 1}
+        self.parent = NS(id='fake', get_config=self.config.get)
+        self.module = shop.underground_shop(self.parent)
+        self.stock = Counter()
+        self.gold = 11000
+        self.page = 0
+        self.pages = [[]]
+        self.module._sync_demand = Mock(return_value=(Counter(), Counter({self.piece: 10})))
+        self.module._get_shop = AsyncMock(side_effect=lambda _: NS(
+            item_list=self.pages[self.page], system_id=1, reset_count=self.page, reset_cost=10))
+
+        async def buy(_, slots):
+            for item in self.pages[self.page]:
+                if item.slot_id in slots:
+                    self.stock[item.type, item.item_id] += item.num
+                    self.gold -= item.price.currency_num
+            return NS(purchase_list=[])
+
+        async def reset(_):
+            self.page += 1
+            self.gold -= 10
+
+        self.client = NS(data=NS(get_inventory=self.stock.__getitem__, get_shop_gold=lambda _: self.gold,
+                                 get_equip_demand_gap=Mock(return_value=Counter()),
+                                 get_memory_demand_gap=Mock(return_value=Counter({self.memory: 1}))),
+                         shop_buy_item=AsyncMock(side_effect=buy), shop_reset=AsyncMock(side_effect=reset),
+                         serialize_reward_summary=AsyncMock(return_value=''))
+
+    def item(self, slot, token, num=1, sold=False):
+        return NS(slot_id=slot, type=token[0], item_id=token[1], num=num, sold=sold, price=NS(currency_num=50))
+
+    async def test_old_settings_are_inert_and_ordinary_path_is_unchanged(self):
+        for group in (daily_modules, shop_modules):
+            self.assertEqual(group.modules.count(shop.underground_shop), 1)
+            self.assertNotIn('sync_growth_stock', [m.__name__ for m in group.modules])
+        self.config.clear()
+        self.config['sync_growth_stock'] = True
+        self.assertEqual(self.module.buy_kind(), ['记忆碎片', '装备'])
+        self.assertIn('每日备装', self.module.config['underground_shop_buy_kind'].candidates)
+        with patch.object(shop.shop_buyer, 'do_task', new_callable=AsyncMock) as ordinary:
+            await self.module.do_task(self.client)
+            ordinary.assert_awaited_once_with(self.client)
+        self.module._sync_demand.assert_not_called()
+
+    async def test_zero_resets_buys_all_needed_packs_on_current_page(self):
+        self.pages = [[self.item(i, self.piece, num=3, sold=i == 1) for i in range(6)]]
+        await self.module.do_task(self.client)
+        self.client.shop_buy_item.assert_awaited_once_with(1, [0, 2, 3, 4])
+        self.module._sync_demand.assert_called_once_with(self.client, True)
+        self.client.shop_reset.assert_not_awaited()
+        self.client.data.get_equip_demand_gap.assert_not_called()
+        self.client.data.get_memory_demand_gap.assert_not_called()
+
+    async def test_reset_ceiling_uses_server_count_even_on_rerun(self):
+        self.config['underground_shop_reset_count'] = 2
+        self.page = 1
+        self.pages = [[], [], [self.item(1, self.piece)]]
+        await self.module.do_task(self.client)
+        self.pages[2][0].sold = True
+        with self.assertRaises(SkipError):
+            await self.module.do_task(self.client)
+        self.client.shop_reset.assert_awaited_once_with(1)
+        self.client.shop_buy_item.assert_awaited_once_with(1, [1])
+
+    async def test_mixed_purchase_shares_slots_and_stops_when_filled(self):
+        self.config.update(underground_shop_buy_kind=['装备', '记忆碎片', '每日备装'],
+                           underground_shop_reset_count=9, underground_shop_buy_equip_consider_unit_fav=True)
+        self.client.data.get_equip_demand_gap.return_value = Counter({self.piece: 5, self.future: 1})
+        self.pages = [[self.item(1, self.piece, 10), self.item(2, self.piece, 10),
+                       self.item(3, self.memory), self.item(4, self.future)]]
+        with patch.object(shop, 'db', NS(equip_max_rank=10, is_equip=shop.db.is_equip,
+                                         is_unit_memory=shop.db.is_unit_memory)):
+            await self.module.do_task(self.client)
+        self.client.data.get_equip_demand_gap.assert_called_once_with(like_unit_only=True, start_rank=1)
+        self.client.shop_buy_item.assert_awaited_once_with(1, [1, 3, 4])
+        self.client.shop_reset.assert_not_awaited()
+
+    async def test_current_before_future_and_reserve_covers_resets(self):
+        self.config['underground_shop_reset_count'] = 9
+        self.gold = 10055
+        self.module._sync_demand.return_value = Counter({self.piece: 1}), Counter({self.piece: 1, self.future: 1})
+        self.pages = [[self.item(1, self.future), self.item(2, self.piece)]]
+        await self.module.do_task(self.client)
+        self.client.shop_buy_item.assert_awaited_once_with(1, [2])
+        self.client.shop_reset.assert_not_awaited()
+
+    async def test_next_rank_shares_stock_but_not_current_priority(self):
+        module = shop.underground_shop(self.parent)
+        module._get_shop = self.module._get_shop
+        self.stock[self.piece] = 1
+        self.client.data.inventory = self.stock
+        self.gold = 10100
+        self.pages = [[self.item(1, self.piece), self.item(2, self.piece), self.item(3, self.future)]]
+        with patch.object(shop, 'SyncGrowthPlanner') as planner, patch.object(shop, 'next_rank_demand') as future, \
+                patch.object(shop.db, 'get_inventory_name_san', side_effect=str):
+            planner.return_value._plan_steps.return_value = [NS(latest_consumption=Counter({self.piece: 2, self.future: 1}))]
+            future.return_value = Counter({self.piece: 1}), Counter()
+            await module.do_task(self.client)
+            self.assertFalse(future.call_args.args[2])
+        self.client.shop_buy_item.assert_awaited_once_with(1, [1, 3])
+
+    async def test_no_need_or_stuck_reset_does_not_loop(self):
+        self.config['underground_shop_reset_count'] = 9
+        self.stock[self.piece] = 10
+        with self.assertRaises(SkipError):
+            await self.module.do_task(self.client)
+        self.client.shop_reset.assert_not_awaited()
+        self.stock.clear()
+        self.client.shop_reset.side_effect = None
+        with self.assertRaises(AbortError):
+            await self.module.do_task(self.client)
+        self.client.shop_reset.assert_awaited_once_with(1)
+
+    async def test_manual_shop_never_predicts(self):
+        manual = shop.sync_growth_underground_shop(self.parent)
+        manual._get_shop = self.module._get_shop
+        with patch.object(shop, 'SyncGrowthPlanner') as planner, patch.object(shop, 'next_rank_demand') as future:
+            planner.return_value._plan_steps.return_value = []
             with self.assertRaises(SkipError):
-                await module.do_task(client)
-        client.shop_buy_item.assert_awaited_once_with(1, [1])
-        client.shop_reset.assert_not_awaited()
+                await manual.do_task(self.client)
+            future.assert_not_called()
+        self.client.shop_reset.assert_not_awaited()
