@@ -339,7 +339,7 @@ growth_modules = ModuleList(
         ex_equip_rank_up,
         ex_equip_enhance_up,
         ex_equip_cleanup_execute,
-        remove_cb_ex_equip,
+        remove_ex_equip,
         ex_equip_state,
         unit_memory_buy,
         unit_promote,
