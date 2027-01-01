@@ -61,16 +61,18 @@ def tag_stamina_consume(cls=None, *, do_check: bool = True):
     def setter(self):
         self.tags.append("体力消耗")
         self.stamina_relative = True
-        if not do_check:
-            return
         old_do_check = self.do_check
         async def new_do_check(client: pcrclient) -> Tuple[bool, str]:
             ok, msg = await old_do_check(client)
             if not ok: 
                 return ok, msg
-            if client.is_stamina_consume_not_run():
+            # 职能券任务可以忽略禅模式，但不能动用留给深域的体力。
+            reserved = self._parent.stamina_reserved_for
+            if reserved and reserved != self.stamina_group:
+                return False, f'{reserved}未刷完，保留体力至下次日常'
+            if do_check and client.is_stamina_consume_not_run():
                 return False, '体力消耗，不执行'
-            return True, ''
+            return True, msg
         self.do_check = new_do_check
 
     if cls is None:
@@ -136,6 +138,8 @@ class ModuleResult:
 
 # refers to a schudule to be done
 class Module:
+    # 同组扫荡可在领取体力后继续使用本轮预留的体力。
+    stamina_group = ""
 
     def __init__(self, parent):
         self.key: str = self.__class__.__name__

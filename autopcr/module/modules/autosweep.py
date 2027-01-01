@@ -620,7 +620,10 @@ class DIY_sweep(Module):
                 if clear_count:
                     clean_cnt[quest_id] += clear_count
                 if no_stamina:
-                    if not clean_cnt: self._log(f"刷取{db.get_quest_name(quest_id)}体力不足")
+                    if self.stamina_group:
+                        self._parent.stamina_reserved_for = self.stamina_group
+                    if self.stamina_group or not clean_cnt:
+                        self._log(f"刷取{db.get_quest_name(quest_id)}体力不足")
                     break
             except SkipError as e:
                 pass
@@ -630,6 +633,10 @@ class DIY_sweep(Module):
                 else:
                     self._log(str(e))
                 break
+        else:
+            # 只有完整遍历计划才能解除预留。重试未启用或中止时继续保留。
+            if self.stamina_group:
+                self._parent.stamina_reserved_for = ""
 
         if clean_cnt:
             msg = '\n'.join(db.get_quest_name(quest) +
@@ -752,6 +759,8 @@ class last_unlock_normal_quest_sweep(DIY_sweep):
         return quest
 
 class TalentSweep(DIY_sweep):
+    stamina_group = "深域"
+
     def get_recovery_areas(self) -> List[int]: ...
     def get_no_max_no_sweep_areas(self) -> List[int]: ...
 
@@ -778,7 +787,7 @@ class TalentSweep(DIY_sweep):
         return ret
 
 @description('''
-每天扫荡！重置扫荡！
+优先扫荡深域。体力不足时为深域保留体力，暂缓其他耗体力任务。
 '''.strip())
 @name("深域扫荡")
 @TalentConfig("talent_sweep_target_recovery_areas", "重置扫荡", [])
@@ -792,7 +801,7 @@ class talent_sweep(TalentSweep):
         return self.get_config('talent_sweep_no_max_no_sweep')
 
 @description('''
-领取邮件体力后再次扫荡！复用「深域扫荡」配置
+领取邮件体力后再次扫荡，复用「深域扫荡」配置。刷完后继续其他耗体力任务。
 '''.strip())
 @name("深域扫荡2")
 @default(True)
