@@ -97,7 +97,7 @@ class ModuleManager:
     def __init__(self, config: dict):
         from .modulelistmgr import ModuleListManager
         self._daily_warnings: List[Tuple[str, str]] = []
-        self.stamina_reserved_for = ""
+        self.stamina_reservation = ""
         self.modules_list: ModuleListManager = ModuleListManager(self)
         self.config = config
 
@@ -208,7 +208,7 @@ class ModuleManager:
                 return resp
             finally:
                 self._daily_warnings.clear()
-                self.stamina_reserved_for = ""
+                self.stamina_reservation = ""
                 if activated:
                     client.deactivate()
         finally:

@@ -195,6 +195,35 @@ class TalentSweepTest(unittest.IsolatedAsyncioTestCase):
         await manager.do_daily()
         self.tasks["smart_shiori_sweep"].assert_awaited_once()
 
+    async def test_skipped_reset_does_not_release_unfinished_plan(self):
+        self.config.update(talent_sweep_target_recovery_areas=[1])
+        manager = self.prepare_daily(stamina=200)
+        data = self.client.data
+        data.talent_quest_area_info[2].daily_clear_count = 15
+
+        def refresh(client):
+            # The count exceeds the first round, but the reset is not confirmed.
+            client.data.talent_quest_area_info[1].daily_clear_count = 16
+            client.data.stamina += 200
+
+        self.tasks["present_receive"].side_effect = refresh
+        await manager.do_daily()
+        self.client.talent_quest_skip.assert_awaited_once_with(self.quest, 15)
+        self.client.talent_quest_recovery_challenge.assert_not_awaited()
+        self.tasks["smart_shiori_sweep"].assert_not_awaited()
+
+    async def test_retry_sees_server_confirmed_clears_without_resweeping(self):
+        manager = self.prepare_daily(stamina=100)
+
+        def refresh(client):
+            for area in client.data.talent_quest_area_info.values():
+                area.daily_clear_count = 15
+
+        self.tasks["present_receive"].side_effect = refresh
+        await manager.do_daily()
+        self.client.talent_quest_skip.assert_not_awaited()
+        self.tasks["smart_shiori_sweep"].assert_awaited_once()
+
     async def test_cron_stamina_exclusion_keeps_role_mission_exception(self):
         manager = self.prepare_daily(stamina=500)
         self.client.set_stamina_consume_not_run()

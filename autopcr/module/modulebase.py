@@ -67,9 +67,8 @@ def tag_stamina_consume(cls=None, *, do_check: bool = True):
             if not ok: 
                 return ok, msg
             # 职能券任务可以忽略禅模式，但不能动用留给深域的体力。
-            reserved = self._parent.stamina_reserved_for
-            if reserved and reserved != self.stamina_group:
-                return False, f'{reserved}未刷完，保留体力至下次日常'
+            if self._parent.stamina_reservation and not self.stamina_priority:
+                return False, self._parent.stamina_reservation
             if do_check and client.is_stamina_consume_not_run():
                 return False, '体力消耗，不执行'
             return True, msg
@@ -138,8 +137,8 @@ class ModuleResult:
 
 # refers to a schudule to be done
 class Module:
-    # 同组扫荡可在领取体力后继续使用本轮预留的体力。
-    stamina_group = ""
+    # 优先扫荡可在领取体力后继续使用本轮预留的体力。
+    stamina_priority = False
 
     def __init__(self, parent):
         self.key: str = self.__class__.__name__
