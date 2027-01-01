@@ -592,6 +592,9 @@ class DIY_sweep(Module):
     async def get_loop_quest(self, client: pcrclient) -> List[Tuple[int, int]]:
         return []
 
+    def on_sweep_end(self, client: pcrclient, plan: List[Tuple[int, int]], no_stamina: bool) -> None:
+        pass
+
     async def do_task(self, client: pcrclient):
         nloop: List[Tuple[int, int]] = await self.get_start_quest(client)
         loop: List[Tuple[int, int]] = await self.get_loop_quest(client)
@@ -613,14 +616,16 @@ class DIY_sweep(Module):
                 return
             raise SkipError("无刷取关卡")
         clean_cnt = Counter()
-        for quest_id, count in _sweep(): 
+        no_stamina = False
+        for quest_id, count in _sweep():
             try:
                 reward, clear_count, no_stamina = await client.quest_skip_aware(quest_id, count, True, True)
                 result += reward
                 if clear_count:
                     clean_cnt[quest_id] += clear_count
                 if no_stamina:
-                    if not clean_cnt: self._log(f"刷取{db.get_quest_name(quest_id)}体力不足")
+                    if self.stamina_priority or not clean_cnt:
+                        self._log(f"刷取{db.get_quest_name(quest_id)}体力不足")
                     break
             except SkipError as e:
                 pass
@@ -631,6 +636,7 @@ class DIY_sweep(Module):
                     self._log(str(e))
                 break
 
+        self.on_sweep_end(client, nloop, no_stamina)
         if clean_cnt:
             msg = '\n'.join(db.get_quest_name(quest) +
             f": 刷取{cnt}次" for quest, cnt in clean_cnt.items())
@@ -752,6 +758,19 @@ class last_unlock_normal_quest_sweep(DIY_sweep):
         return quest
 
 class TalentSweep(DIY_sweep):
+    stamina_priority = True
+
+    def on_sweep_end(self, client: pcrclient, plan: List[Tuple[int, int]], no_stamina: bool) -> None:
+        if no_stamina:
+            self._parent.stamina_reservation = "深域未刷完，保留体力至下次日常"
+        elif self._parent.stamina_reservation:
+            # 跳过重置也会抛出 SkipError，只有服务端确认达到每个目标才能解除预留。
+            for quest, target in plan:
+                area = client.data.talent_quest_area_info.get(db.get_talent_id_from_quest_id(quest))
+                if not area or area.daily_clear_count < target:
+                    return
+            self._parent.stamina_reservation = ""
+
     def get_recovery_areas(self) -> List[int]: ...
     def get_no_max_no_sweep_areas(self) -> List[int]: ...
 
@@ -778,7 +797,7 @@ class TalentSweep(DIY_sweep):
         return ret
 
 @description('''
-每天扫荡！重置扫荡！
+优先扫荡深域。体力不足时为深域保留体力，暂缓其他耗体力任务。
 '''.strip())
 @name("深域扫荡")
 @TalentConfig("talent_sweep_target_recovery_areas", "重置扫荡", [])
@@ -792,7 +811,7 @@ class talent_sweep(TalentSweep):
         return self.get_config('talent_sweep_no_max_no_sweep')
 
 @description('''
-领取邮件体力后再次扫荡！复用「深域扫荡」配置
+领取邮件体力后再次扫荡，复用「深域扫荡」配置。刷完后继续其他耗体力任务。
 '''.strip())
 @name("深域扫荡2")
 @default(True)
